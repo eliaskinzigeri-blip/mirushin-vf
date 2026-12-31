@@ -1,0 +1,18 @@
+{
+  "sourceName": "VF-AllInOne",
+  "iconUrl": "https://raw.githubusercontent.com/xdfkenny/xdfkenny-Modules/main/anime-sama/icon.png",
+  "author": {
+    "name": "eliaskinzigeri-blip",
+    "icon": "https://raw.githubusercontent.com/xdfkenny/xdfkenny-Modules/main/anime-sama/icon.png"
+  },
+  "version": "1.0.0",
+  "language": "French (VOSTFR/VF)",
+  "streamType": "HLS",
+  "quality": "1080p",
+  "baseUrl": "https://anime-sama.tv",
+  "searchBaseUrl": "https://anime-sama.tv/catalogue/?search=%s",
+  "scriptUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/vf-allinone.js",
+  "asyncJS": true,
+  "streamAsyncJS": true,
+  "softsub": false
+}
