@@ -279,6 +279,36 @@ function seasonAliases(anime, works, num) {
     return bases.slice(0, 2).flatMap(name => [`${name} Season ${num}`, `${name} ${ordinal} Season`]);
 }
 
+// Sections vidéo d'une fiche : [{ name, url, num }]. num = 0 pour un film, un OAV, un hors-série
+// ou une version remontée, qui ne sont pas de vraies saisons.
+function seasonPanels(html, base) {
+    const panels = [], seenUrls = new Set();
+    for (const [, rawName, path] of stripComments(html).matchAll(/panneauAnime\s*\(\s*["']([^"]*?)["']\s*,\s*["']([^"']+)["']\s*\)/gi)) {
+        const name = cleanText(rawName);
+        if (name.toLowerCase() === 'nom' || path.toLowerCase() === 'url' || /scan/i.test(path)) continue;
+        const url = (path.startsWith('http') ? path : base + path).replace(/\/?$/, '/');
+        if (seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        const num = parseInt((url.match(/\/saison(\d+)(?:-\d+)?\//i) || [])[1] || "0", 10);
+        panels.push({ name: name.replace(/\(?\b(VOSTFR|VF)\b\)?/i, '').trim(), url, num });
+    }
+    return panels;
+}
+
+// Numéro unique par section, pour un sélecteur de saisons : les vraies saisons gardent le leur,
+// le reste (films, OAV...) est rangé après, à partir de 101.
+function numberedPanels(html, base) {
+    const used = new Set();
+    let extra = 100;
+    return seasonPanels(html, base).map(panel => {
+        const season = panel.num > 0 && !used.has(panel.num) ? panel.num : ++extra;
+        used.add(season);
+        return { ...panel, season };
+    });
+}
+
+const seriesHref = anime => `${anime.href}?series=1&title=${encodeURIComponent(anime.title)}`;
+
 async function searchResults(keyword) {
     try {
         const { title: wanted, season } = splitSeason(keyword);
@@ -296,33 +326,26 @@ async function searchResults(keyword) {
 
         const expanded = (await Promise.all(works.slice(0, 3).map(async (anime) => {
             const query = (num) => `?title=${encodeURIComponent(anime.title)}&season=${num}`;
-            const fallback = [{ title: anime.title, image: anime.image, href: `${anime.href}saison1/vostfr/${query(1)}` }];
+            // L'œuvre entière, pour les lecteurs qui savent regrouper les saisons. Ignoré par les autres.
+            const series = { title: anime.title, href: seriesHref(anime), image: anime.image, aliases: anime.aliases.slice(0, 5) };
+            const fallback = [{ series, title: anime.title, image: anime.image, href: `${anime.href}saison1/vostfr/${query(1)}` }];
             const html = await withTimeout(() => cached(anime.href, () => getPage(anime.href)), SOURCE_TIMEOUT, "");
             if (!html) return fallback;
 
-            const seasons = [], seenUrls = new Set();
-            for (const [, rawName, path] of stripComments(html).matchAll(/panneauAnime\s*\(\s*["']([^"]*?)["']\s*,\s*["']([^"']+)["']\s*\)/gi)) {
-                const name = cleanText(rawName);
-                if (name.toLowerCase() === 'nom' || path.toLowerCase() === 'url' || /scan/i.test(path)) continue;
-                const fullUrl = (path.startsWith('http') ? path : anime.href + path).replace(/\/?$/, '/');
-                if (seenUrls.has(fullUrl)) continue;
-                seenUrls.add(fullUrl);
-                // 0 = film, OAV, hors-série ou version remontée : pas une vraie saison.
-                const num = parseInt((fullUrl.match(/\/saison(\d+)(?:-\d+)?\//i) || [])[1] || "0", 10);
-                seasons.push({
-                    title: `${anime.title} — ${name.replace(/\(?\b(VOSTFR|VF)\b\)?/i, '').trim()}`,
-                    image: anime.image,
-                    href: fullUrl + query(num),
-                    aliases: num > 0 && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
-                    asked: season > 0 && num === season && rank(anime) < 3
-                });
-            }
+            const seasons = seasonPanels(html, anime.href).map(({ name, url, num }) => ({
+                title: `${anime.title} — ${name}`,
+                image: anime.image,
+                href: url + query(num),
+                aliases: num > 0 && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
+                series,
+                asked: season > 0 && num === season && rank(anime) < 3
+            }));
             return seasons.length ? seasons : fallback;
         }))).flat();
 
         // « Saison 2 » demandée : elle passe en tête.
         if (season) expanded.sort((a, b) => !!b.asked - !!a.asked);
-        return JSON.stringify(expanded.map(({ title, image, href, aliases = [] }) => ({ title, image, href, aliases })));
+        return JSON.stringify(expanded.map(({ title, image, href, aliases = [], series }) => ({ title, image, href, aliases, series })));
     } catch (e) {
         return JSON.stringify([]);
     }
@@ -340,14 +363,17 @@ async function extractDetails(url) {
 
         const html = await withTimeout(() => cached(detailsUrl, () => getPage(detailsUrl)), SOURCE_TIMEOUT, "");
         let description = "Pas de description disponible.";
-        let descMatch = html.match(/<meta[^>]+name=["']description["'][^>]+content=["'](.+?)["']\s*\/?>/i) ||
-                        html.match(/<meta[^>]+content=["'](.+?)["'][^>]+name=["']description["']/i) ||
-                        html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["'](.+?)["']\s*\/?>/i);
+        const descMatch = html.match(/<meta[^>]+name="description"[^>]+content="([^"]*)"/i) ||
+                          html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]*)"/i);
 
         if (descMatch && descMatch[1]) {
             description = cleanText(descMatch[1]);
         }
-        return JSON.stringify([{ description, aliases: "VF-AllInOne v7" }]);
+        const title = cleanText((html.match(/<h[1-4][^>]*id=["']titreOeuvre["'][^>]*>([\s\S]*?)<\/h[1-4]>/i) || [])[1]) || parseQueryParam(url, "title");
+        const image = cleanText((html.match(/id=["']coverOeuvre["'][^>]*\bsrc=["']([^"']+)["']/i) ||
+                                 html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || [])[1]);
+        const seasons = numberedPanels(html, detailsUrl).map(({ season, name }) => ({ number: season, name }));
+        return JSON.stringify([{ title, image, description, aliases: "VF-AllInOne v7", seasons }]);
     } catch (e) {
         return JSON.stringify([{ description: "Erreur de chargement", aliases: "VF-AllInOne v7" }]);
     }
@@ -364,14 +390,34 @@ function languageUrls(seasonUrl) {
     return ["vostfr", "vf", "vf2"].map(l => ({ lang: l.toUpperCase(), url: seasonUrl.replace(current[0], `/${l}/`) }));
 }
 
+// Tous les épisodes de toutes les saisons, chacun avec sa saison.
+async function extractSeriesEpisodes(url) {
+    const base = currentUrl(url).split('?')[0].replace(/\/?$/, '/');
+    const title = encodeURIComponent(parseQueryParam(url, "title"));
+    const html = await withTimeout(() => cached(base, () => getPage(base)), SOURCE_TIMEOUT, "");
+    const lists = await Promise.all(numberedPanels(html, base).map(async ({ url, name, num, season }) =>
+        JSON.parse(await seasonEpisodes(`${url}?title=${title}&season=${num}`, 1))
+            .map(episode => ({ ...episode, season, seasonName: name }))));
+    return JSON.stringify(lists.flat());
+}
+
 async function extractEpisodes(url) {
+    try {
+        return /[?&]series=1\b/.test(url) ? await extractSeriesEpisodes(url) : await seasonEpisodes(url, 2);
+    } catch (e) {
+        return JSON.stringify([]);
+    }
+}
+
+// languages : 2 compare VOSTFR et VF, 1 lit seulement la langue de l'adresse (œuvre entière).
+async function seasonEpisodes(url, languages) {
     try {
         const baseSeasonUrl = currentUrl(url).split('?')[0].replace(/\/?$/, '/');
         const seasonParam = parseInt(parseQueryParam(url, "season") || "0", 10);
         const slugMatch = baseSeasonUrl.match(/\/catalogue\/([^\/]+)/i);
         const searchTitle = parseQueryParam(url, "title") || (slugMatch ? slugMatch[1].replace(/-/g, ' ') : "");
 
-        const pages = await Promise.all(languageUrls(baseSeasonUrl).slice(0, 2).map(l =>
+        const pages = await Promise.all((languages === 1 ? [{ url: baseSeasonUrl }] : languageUrls(baseSeasonUrl).slice(0, 2)).map(l =>
             withTimeout(() => fetchAsSeasonData(l.url), SOURCE_TIMEOUT, null)));
 
         // Réunit les épisodes des deux langues par nom : l'une peut être en avance sur l'autre.

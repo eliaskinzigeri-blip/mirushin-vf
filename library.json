@@ -1,0 +1,4 @@
+[
+  { "id": "anime", "manifestUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/vf-allinone.json" },
+  { "id": "scans", "manifestUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/scans-allinone.json" }
+]

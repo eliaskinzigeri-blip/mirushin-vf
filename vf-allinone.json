@@ -5,7 +5,7 @@
     "name": "eliaskinzigeri-blip",
     "icon": "https://raw.githubusercontent.com/xdfkenny/xdfkenny-Modules/main/anime-sama/icon.png"
   },
-  "version": "1.3.0",
+  "version": "1.4.0",
   "language": "French (VOSTFR/VF)",
   "streamType": "HLS",
   "quality": "1080p",
@@ -14,5 +14,6 @@
   "scriptUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/vf-allinone.js",
   "asyncJS": true,
   "streamAsyncJS": true,
-  "softsub": false
+  "softsub": false,
+  "classification": "teen"
 }

@@ -380,7 +380,7 @@ async function extractDetails(href) {
     const refs = decodeHref(href);
     const providers = PROVIDERS.filter(p => refs[p.id] && p.getDetails);
     const answers = await askAll(providers, async p => [await p.getDetails(refs[p.id])]);
-    return [{ description: answers.map(a => a.items[0]).find(Boolean) || "", aliases: "", airdate: "" }];
+    return [{ title: refs.title || "", description: answers.map(a => a.items[0]).find(Boolean) || "", aliases: "", airdate: "" }];
 }
 
 async function extractChapters(href) {
