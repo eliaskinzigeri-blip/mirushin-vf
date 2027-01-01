@@ -522,10 +522,25 @@ async function seasonEpisodes(url, languages) {
 // ==========================================
 // 6. LECTEURS VIDÉO
 // Pour en ajouter un : son nom, comment le reconnaître, et comment obtenir son flux.
-// L'ordre de la liste est l'ordre d'affichage : les plus rapides et fiables d'abord.
+// L'ordre de la liste est l'ordre d'affichage : la meilleure image d'abord. Mesures de janvier 2027 :
+// Ansembed 1080p (4 à 5 Mb/s), Uqload 1080p (3 à 4 Mb/s), VOE 720p (1 Mb/s, débit bridé).
 // ==========================================
 
 const PLAYERS = [
+    {
+        name: "Ansembed",
+        test: url => /\/\/(?:www\.)?ansembed\./i.test(url),
+        stream: async (url, referer) => ({ streamUrl: vidhideExtractor(await getPage(url, referer)), referer: url.split("/").slice(0, 3).join("/") + "/" })
+    },
+    {
+        name: "Uqload",
+        test: url => /\/\/(?:www\.)?uqload\./i.test(url),
+        // N'accepte que les sites autorisés : il faut le Referer de la page d'origine.
+        stream: async (url, referer) => ({
+            streamUrl: vidhideExtractor(await getPage(url.replace(/uqload\.\w+/i, "uqload.vc"), referer)),
+            referer: "https://uqload.vc/"
+        })
+    },
     {
         name: "VOE",
         test: url => /^https?:\/\/[^\/]+\/e\/\w+\/?$/i.test(url),
@@ -541,20 +556,6 @@ const PLAYERS = [
                 page = target;
             }
         }
-    },
-    {
-        name: "Ansembed",
-        test: url => /\/\/(?:www\.)?ansembed\./i.test(url),
-        stream: async (url, referer) => ({ streamUrl: vidhideExtractor(await getPage(url, referer)), referer: url.split("/").slice(0, 3).join("/") + "/" })
-    },
-    {
-        name: "Uqload",
-        test: url => /\/\/(?:www\.)?uqload\./i.test(url),
-        // N'accepte que les sites autorisés : il faut le Referer de la page d'origine.
-        stream: async (url, referer) => ({
-            streamUrl: vidhideExtractor(await getPage(url.replace(/uqload\.\w+/i, "uqload.vc"), referer)),
-            referer: "https://uqload.vc/"
-        })
     },
     {
         name: "Sendvid",
