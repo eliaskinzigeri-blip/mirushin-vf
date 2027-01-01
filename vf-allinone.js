@@ -1,18 +1,82 @@
 // ==========================================
-// MODULE SORA / MIRUSHIN — VF-AllInOne v5
-// Multistream Rapide : Anime-Sama (episodes.js) + Vostfree + VoirAnime (.to)
-// Fix VOE auto-détecté (tous miroirs) + Fix Uqload + Fix Sendvid + Priorité VF / MP4
+// MODULE SORA / MIRUSHIN — VF-AllInOne v6
+// Sources : Anime-Sama (principale) + Vostfree (renfort), interrogées en parallèle.
 // ==========================================
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+const SOURCE_TIMEOUT = 3500;  // Maximum par source, toutes requêtes comprises.
+const PLAYER_TIMEOUT = 3500;  // Maximum par lecteur vidéo.
+const ENOUGH_TIMEOUT = 4000;  // Après ce délai, on n'attend plus les retardataires si des flux sont prêts.
+const CHECK_TIMEOUT = 2000;   // Vérification d'un flux : au-delà, on le garde sans conclure.
+
+let asBase = "https://anime-sama.tv";          // Mis à jour si le site change d'adresse.
+let voeHost = "brittanytotalunder.com";        // Serveur VOE final, mis à jour à chaque redirection.
+
+// Rend la valeur de repli en cas d'erreur ou de délai dépassé : ne lève jamais d'erreur.
+function withTimeout(task, ms, fallback) {
+    let timer;
+    return Promise.race([
+        Promise.resolve().then(task).catch(() => fallback),
+        new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms); })
+    ]).then(value => {
+        if (typeof clearTimeout === "function") clearTimeout(timer);
+        return value;
+    });
+}
+
+// Premier résultat non vide parmi plusieurs tâches, sinon null.
+function firstValid(tasks) {
+    return new Promise(resolve => {
+        let left = tasks.length;
+        const done = value => {
+            if (value) resolve(value);
+            else if (--left === 0) resolve(null);
+        };
+        tasks.forEach(task => Promise.resolve().then(task).then(done, () => done(null)));
+    });
+}
 
 function fetchTimeout(url, headers = { "User-Agent": UA }, method = "GET", body = null, ms = 3500, followRedirects = true, encoding = null) {
+    let timer;
     return Promise.race([
         encoding
             ? fetchv2(url, headers, method, body, followRedirects, encoding)
             : fetchv2(url, headers, method, body),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))
-    ]);
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), ms); })
+    ]).finally(() => { if (typeof clearTimeout === "function") clearTimeout(timer); });
+}
+
+// Texte d'une page, ou "" si elle répond en erreur (404, 403...).
+async function getPage(url, referer) {
+    const res = await fetchTimeout(url, { "User-Agent": UA, "Referer": referer || url }, "GET", null, SOURCE_TIMEOUT);
+    return res.status && res.status !== 200 ? "" : await res.text();
+}
+
+function cleanText(raw) {
+    const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", rsquo: "’", hellip: "…", ndash: "–", mdash: "—" };
+    return String(raw || "")
+        .replace(/<[^>]*>/g, "")
+        .replace(/&(?:#x([\da-f]+)|#(\d+)|(\w+));/gi, (whole, hex, dec, name) => {
+            if (name) return named[name.toLowerCase()] || whole;
+            return String.fromCodePoint(hex ? parseInt(hex, 16) : Number(dec));
+        })
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+// Retire les commentaires JS : le site y laisse d'anciennes saisons et d'anciennes listes.
+function stripComments(code) {
+    return code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+}
+
+// « Jujutsu Kaisen 2nd Season » -> { title: "jujutsu kaisen", season: 2 }
+function splitSeason(text) {
+    let season = 0;
+    const title = normalizeStr(text)
+        .replace(/\b(?:season|saison)\s*(\d+)\b|\b(\d+)(?:st|nd|rd|th)\s+season\b/g, (_, a, b) => { season = season || parseInt(a || b, 10); return " "; })
+        .replace(/\s+/g, " ")
+        .trim();
+    return { title, season };
 }
 
 function normalizeStr(s) {
@@ -28,294 +92,216 @@ function parseQueryParam(url, key) {
     return m ? decodeURIComponent(m[1]) : "";
 }
 
-function extractEmbedUrlsFromHtml(html) {
-    const urls = [];
-    const iframeRegex = /<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/gi;
-    let m;
-    while ((m = iframeRegex.exec(html)) !== null) {
-        const u = m[1].trim();
-        if (!/google|facebook|twitter|disqus|chat|ads/i.test(u)) urls.push(u);
-    }
-    const directRegex = /["'](https?:\/\/(?:video\.sibnet\.ru|sendvid\.com|voe\.sx|uqload\.\w+|vidmoly\.\w+|streamtape\.com|smoothpre\.com|[^"']*vidhide[^"']*|[^"']*lplayer[^"']*)[^"']+)["']/gi;
-    while ((m = directRegex.exec(html)) !== null) {
-        urls.push(m[1].replace(/\\\//g, '/').trim());
-    }
-    return urls;
-}
-
 // ==========================================
 // 1. SOURCE 1 : ANIME-SAMA (AVEC EPISODES.JS)
 // ==========================================
 
-async function getDomainsList() {
-    try {
-        const response = await fetchTimeout("https://anime-sama.pw/", { "User-Agent": UA }, "GET", null, 2500);
-        const html = await response.text();
-        const domainRegex = /{ name: '([^']+)' }/g;
-        const domains = [];
-        let match;
-        while ((match = domainRegex.exec(html)) !== null) domains.push(match[1]);
-        return domains.length > 0 ? domains : ["anime-sama.tv"];
-    } catch (err) {
-        return ["anime-sama.tv"];
-    }
+// Les liens enregistrés avec une ancienne adresse du site restent utilisables.
+function currentUrl(url) {
+    return String(url).replace(/^https?:\/\/(?:www\.)?anime-sama\.\w+/i, asBase);
 }
 
-async function trySearchAS(domain, keyword) {
-    try {
-        const headers = {
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": `https://${domain}/`,
-            "User-Agent": UA
-        };
-        const response = await fetchTimeout(`https://${domain}/template-php/defaut/fetch.php`, headers, "POST", `query=${encodeURIComponent(keyword)}`, 3500);
-        const html = await response.text();
-        const results = [];
-        const regex = /<a[^>]+href=["']([^"']+)["'][\s\S]*?<img[^>]+src=["']([^"']+)["'][\s\S]*?<h3[^>]*>(.*?)<\/h3>/gi;
-        let match;
+async function searchAS(base, keyword) {
+    const res = await fetchTimeout(`${base}/template-php/defaut/fetch.php`, {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": `${base}/`,
+        "User-Agent": UA
+    }, "POST", `query=${encodeURIComponent(keyword)}`, SOURCE_TIMEOUT);
+    if (res.status && res.status !== 200) throw new Error("HTTP " + res.status);
+    const html = await res.text();
+    const results = [];
+    for (const card of html.split(/<a\b/i).slice(1)) {
+        const href = card.match(/href=["']([^"']*\/catalogue\/[^"'\/?]+)\/?["']/i);
+        const title = cleanText((card.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i) || [])[1]);
+        if (!href || !title) continue;
+        const meta = (card.match(/asn-search-meta">([^<]*)/i) || [])[1];
+        if (meta && !/anime|film/i.test(meta)) continue; // Œuvre en scans uniquement.
+        const image = cleanText((card.match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i) || [])[1]);
+        const aliases = cleanText((card.match(/asn-search-result-subtitle">([\s\S]*?)<\/p>/i) || [])[1]);
+        const url = (href[1].startsWith("/") ? base + href[1] : href[1]) + "/";
+        if (results.some(x => x.href === url)) continue;
+        results.push({
+            title,
+            image: image.startsWith("/") ? base + image : image,
+            href: url,
+            names: [title, ...aliases.split(/,\s*/)].map(normalizeStr).filter(Boolean)
+        });
+    }
+    return results;
+}
 
-        while ((match = regex.exec(html)) !== null) {
-            let href = match[1].trim();
-            let image = match[2].trim();
-            let title = match[3].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&#8211;/g, "-").trim();
-            if (href.startsWith('/')) href = `https://${domain}${href}`;
-            if (image.startsWith('/')) image = `https://${domain}${image}`;
-            if (!results.find(r => r.href === href)) results.push({ title, image, href });
-        }
-        return results;
+// Si l'adresse connue ne répond plus, lit la liste officielle et essaie toutes les autres à la fois.
+async function searchAnyDomain(keyword) {
+    try {
+        return await searchAS(asBase, keyword);
     } catch (e) {
-        return [];
+        const html = await withTimeout(() => getPage("https://anime-sama.pw/"), 2500, "");
+        const bases = [...html.matchAll(/name:\s*'(anime-sama\.\w+)'/g)].map(m => `https://${m[1]}`).filter(b => b !== asBase);
+        const found = bases.length ? await withTimeout(() => firstValid(bases.map(base => async () => {
+            const results = await searchAS(base, keyword);
+            return results.length ? { base, results } : null;
+        })), SOURCE_TIMEOUT, null) : null;
+        if (!found) return [];
+        asBase = found.base;
+        return found.results;
     }
 }
 
+// Listes de liens par lecteur. Une entrée vide signifie « pas d'épisode sur ce lecteur » :
+// il faut la garder, sinon tous les épisodes suivants se décalent.
 function parseAsArrays(text) {
-    let epCount = 0;
     const arrays = [];
     const arrayRegex = /var\s+eps[0-9]+\s*=\s*\[([^\]]*)\]/g;
     let m;
     while ((m = arrayRegex.exec(text)) !== null) {
-        const entries = (m[1].match(/['"]([^'"]+)['"]/g) || []).map(s => s.replace(/['"]/g, '').trim());
-        if (entries.length > 0) {
-            arrays.push(entries);
-            if (entries.length > epCount) epCount = entries.length;
-        }
+        const entries = (m[1].match(/"[^"]*"|'[^']*'/g) || []).map(x => x.slice(1, -1).trim());
+        if (entries.some(Boolean)) arrays.push(entries);
     }
     const jetonMatch = text.match(/var\s+epsJeton\s*=\s*["']([^"']+)["']/);
-    return { epCount, arrays, jeton: jetonMatch ? jetonMatch[1] : "" };
+    return { epCount: Math.max(0, ...arrays.map(a => a.length)), arrays, jeton: jetonMatch ? jetonMatch[1] : "" };
+}
+
+// Noms des épisodes, dans l'ordre des liens. Chaque page peut changer la numérotation
+// (« creerListe(1089, 1092);newSPF("EggHead SP 1"); ») : on rejoue ces appels.
+function parseAsLabels(html, total) {
+    const list = [];
+    let extras = 0, custom = false;
+    for (const script of html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []) {
+        const code = stripComments(script).replace(/function\s+\w+\([^)]*\)/g, "");
+        for (const [, name, raw] of code.matchAll(/\b(resetListe|creerListe|newSPF?|finirListe(?:OP)?)\(("[^"]*"|'[^']*'|[^)]*)\)/g)) {
+            const arg = raw.trim().replace(/^["']|["']$/g, "");
+            custom = true;
+            if (name === "resetListe") { list.length = 0; extras = 0; }
+            else if (name.startsWith("newSP")) { list.push(arg); extras++; }
+            else {
+                const [from, to] = raw.split(",").map(Number);
+                // finirListeOP complète jusqu'au dernier lien, quel que soit le numéro de départ.
+                const last = name === "creerListe" ? to : name === "finirListe" ? total - extras : from + total - list.length - 1;
+                for (let n = from; n <= last && list.length < 5000; n++) list.push(String(n));
+            }
+        }
+    }
+    if (!custom || !list.length) return Array.from({ length: total }, (_, i) => String(i + 1));
+    return list.slice(0, total);
 }
 
 async function fetchAsSeasonData(seasonUrl) {
     const clean = seasonUrl.replace(/\/?$/, '/');
-    const [jsText, htmlText] = await Promise.all([
-        fetchTimeout(`${clean}episodes.js`, { "User-Agent": UA, "Referer": clean }, "GET", null, 3000)
-            .then(r => r.text()).catch(() => ""),
-        fetchTimeout(clean, { "User-Agent": UA, "Referer": clean }, "GET", null, 3000)
-            .then(r => r.text()).catch(() => "")
-    ]);
-    return parseAsArrays((jsText || "") + "\n" + (htmlText || ""));
+    let html = await getPage(clean);
+    let data = parseAsArrays(html);
+    // Ancien emplacement des liens, gardé au cas où le site y reviendrait.
+    if (html && !data.arrays.length) data = parseAsArrays(await getPage(`${clean}episodes.js`, clean));
+    data.labels = parseAsLabels(html, data.epCount);
+    return data;
 }
+
+const isNumber = label => /^\d+(?:\.\d+)?$/.test(label);
 
 // ==========================================
 // 2. SOURCE 2 : VOSTFREE (VF + VOSTFR)
 // ==========================================
 
-const VOSTFREE_HOSTS = ["https://vostfree.ws", "https://ipv4.vostfree.ws"];
+const VOSTFREE = "https://ipv4.vostfree.ws"; // vostfree.ws redirige ici, mais perd la recherche (POST) en route.
 
-async function fetchVostfreeEmbeds(title, seasonNum, epNumber) {
+// Titre et saison exacts exigés : « Naruto » ne doit pas donner « Naruto Shippuden » ou un film.
+async function fetchVostfreeEmbeds(title, season, epNumber) {
     const found = [];
-    try {
-        const query = seasonNum > 1 ? `${title} ${seasonNum}` : title;
-        let searchHtml = "";
-        let activeHost = VOSTFREE_HOSTS[0];
+    const wanted = normalizeStr(title);
+    const res = await fetchTimeout(`${VOSTFREE}/index.php?do=search`, {
+        "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA, "Referer": `${VOSTFREE}/`
+    }, "POST", `do=search&subaction=search&story=${encodeURIComponent(title)}`, SOURCE_TIMEOUT);
+    const html = await res.text();
 
-        for (let host of VOSTFREE_HOSTS) {
-            try {
-                const res = await fetchTimeout(
-                    `${host}/index.php?do=search`,
-                    { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA, "Referer": `${host}/` },
-                    "POST",
-                    `do=search&subaction=search&story=${encodeURIComponent(query)}`,
-                    3000
-                );
-                const txt = await res.text();
-                if (txt && txt.length > 500 && !txt.includes("Just a moment")) {
-                    searchHtml = txt;
-                    activeHost = host;
-                    break;
-                }
-            } catch (e) {}
-        }
-        if (!searchHtml) return found;
+    const pages = new Map();
+    for (const [, href, label] of html.matchAll(/<div class="title"><a href="(https?:\/\/[^"]*vostfree\.ws\/\d+-[^"]+\.html)"[^>]*>([^<]*)</gi)) {
+        const name = normalizeStr(cleanText(label));
+        const lang = /\b(vf|french)$/.test(name) ? "VF" : "VOSTFR";
+        const base = splitSeason(name.replace(/\b(vf|french|vostfr)$/, "").trim());
+        const number = base.season ? null : base.title.match(/^(.*\D)\s(\d)$/); // « Shingeki no Kyojin 3 »
+        const pageTitle = number && base.title !== wanted ? number[1].trim() : base.title;
+        const pageSeason = base.season || (number && base.title !== wanted ? Number(number[2]) : 1);
+        // Une demi-saison (« part 2 ») recommence sa numérotation : trop risqué.
+        if (pageTitle !== wanted || pageSeason !== season || /-part-\d/i.test(href)) continue;
+        if (!pages.has(lang)) pages.set(lang, href);
+    }
 
-        const normTitle = normalizeStr(title);
-        const words = normTitle.split(" ").filter(w => w.length > 2);
-        const linkRegex = /<a[^>]+href=["'](https?:\/\/[^"']*vostfree\.ws\/\d+-[^"']+\.html)["'][^>]*>([\s\S]*?)<\/a>/gi;
-        let m;
-        const candidatePages = [];
-        const seen = new Set();
-
-        while ((m = linkRegex.exec(searchHtml)) !== null) {
-            const href = m[1].trim();
-            if (seen.has(href)) continue;
-            const label = m[2].replace(/<[^>]+>/g, ' ');
-            const normHref = normalizeStr(href + " " + label);
-            const hits = words.filter(w => normHref.includes(w)).length;
-            if (words.length > 0 && hits < Math.ceil(words.length * 0.6)) continue;
-
-            seen.add(href);
-            const isVf = /\b(vf|french)\b/i.test(normHref);
-            candidatePages.push({ href, lang: isVf ? "VF" : "VOSTFR" });
-            if (candidatePages.length >= 2) break;
-        }
-
-        await Promise.all(candidatePages.map(async (page) => {
-            try {
-                const pRes = await fetchTimeout(page.href, { "User-Agent": UA, "Referer": `${activeHost}/` }, "GET", null, 3000);
-                const pHtml = await pRes.text();
-
-                const epBlockRegex = new RegExp(`id=["']player_${epNumber}["'][\\s\\S]{0,1500}`, "i");
-                const blockMatch = pHtml.match(epBlockRegex);
-                const scope = blockMatch ? blockMatch[0] : pHtml;
-
-                const sibRegex = /sibnet[^>]*>(\d+)</gi;
-                let sm;
-                while ((sm = sibRegex.exec(scope)) !== null) {
-                    found.push({ url: `https://video.sibnet.ru/shell.php?videoid=${sm[1]}`, lang: page.lang, src: "VF-WS" });
-                }
-                const uqRegex = /uqload[^>]*>([a-zA-Z0-9]+)</gi;
-                let um;
-                while ((um = uqRegex.exec(scope)) !== null) {
-                    found.push({ url: `https://uqload.cx/embed-${um[1]}.html`, lang: page.lang, src: "VF-WS" });
-                }
-                const directUrls = extractEmbedUrlsFromHtml(scope);
-                for (let u of directUrls) found.push({ url: u, lang: page.lang, src: "VF-WS" });
-            } catch (e) {}
-        }));
-    } catch (e) {}
+    await Promise.all([...pages].map(async ([lang, href]) => {
+        try {
+            const page = await getPage(href, `${VOSTFREE}/`);
+            // Épisode -> bloc de boutons -> lecteurs -> identifiants des vidéos.
+            const option = [...page.matchAll(/<option value="(buttons_\d+)"[^>]*>\s*(?:episode|épisode)?\s*0*(\d+(?:\.\d+)?)\s*</gi)]
+                .find(([, , n]) => Number(n) === epNumber);
+            if (!option) return;
+            const block = page.match(new RegExp(`id="${option[1]}"[^>]*>([\\s\\S]*?</div>)\\s*</div>`, "i"));
+            for (const [, id, type] of (block ? block[1] : "").matchAll(/id="player_(\d+)" class="new_player_(\w+)"/gi)) {
+                const value = cleanText((page.match(new RegExp(`id="content_player_${id}"[^>]*>([^<]*)<`, "i")) || [])[1]);
+                let url = "";
+                if (/^https?:\/\//i.test(value)) url = value;
+                else if (type === "sibnet" && /^\d+$/.test(value)) url = `https://video.sibnet.ru/shell.php?videoid=${value}`;
+                else if (type === "uqload" && /^\w+$/.test(value)) url = `https://uqload.vc/embed-${value}.html`;
+                if (url) found.push({ url, lang, src: "VFREE", referer: `${VOSTFREE}/` });
+            }
+        } catch (e) {}
+    }));
     return found;
 }
 
 // ==========================================
-// 3. SOURCE 3 : VOIRANIME (.TO)
-// ==========================================
-
-async function fetchVoirAnimeEmbeds(title, seasonNum, epNumber) {
-    const found = [];
-    try {
-        const host = "https://voir-anime.to";
-        const query = seasonNum > 1 ? `${title} ${seasonNum}` : title;
-        const res = await fetchTimeout(`${host}/?s=${encodeURIComponent(query)}&post_type=wp-manga`, { "User-Agent": UA }, "GET", null, 3000);
-        const searchHtml = await res.text();
-        if (!searchHtml || searchHtml.length < 500 || searchHtml.includes("Just a moment")) return found;
-
-        const normTitle = normalizeStr(title);
-        const words = normTitle.split(" ").filter(w => w.length > 2);
-        const cardRegex = /<a[^>]+href=["'](https?:\/\/voir-anime\.to\/anime\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-        let m;
-        const candidatePages = [];
-        const seenPages = new Set();
-
-        while ((m = cardRegex.exec(searchHtml)) !== null) {
-            const href = m[1].trim();
-            if (seenPages.has(href)) continue;
-            const normHref = normalizeStr(href + " " + m[2].replace(/<[^>]+>/g, ''));
-            const hits = words.filter(w => normHref.includes(w)).length;
-            if (words.length > 0 && hits < Math.ceil(words.length * 0.6)) continue;
-
-            seenPages.add(href);
-            const isVf = /\bvf\b/i.test(normHref);
-            candidatePages.push({ href, lang: isVf ? "VF" : "VOSTFR" });
-            if (candidatePages.length >= 2) break;
-        }
-
-        await Promise.all(candidatePages.map(async (page) => {
-            try {
-                const pRes = await fetchTimeout(page.href, { "User-Agent": UA, "Referer": `${host}/` }, "GET", null, 3000);
-                const pHtml = await pRes.text();
-                const epRegex = new RegExp(`href=["'](https?:\\/\\/voir-anime\\.to\\/anime\\/[^"']*-(?:0*${epNumber})(?:-(?:vostfr|vf))?\\/?)["']`, "i");
-                const epMatch = pHtml.match(epRegex);
-                if (!epMatch) return;
-
-                const epRes = await fetchTimeout(epMatch[1], { "User-Agent": UA, "Referer": page.href }, "GET", null, 3000);
-                const epHtml = await epRes.text();
-                const urls = extractEmbedUrlsFromHtml(epHtml);
-                for (let u of urls) found.push({ url: u, lang: page.lang, src: "VA" });
-            } catch (e) {}
-        }));
-    } catch (e) {}
-    return found;
-}
-
-// ==========================================
-// 4. RECHERCHE RAPIDE (SAISONS SÉPARÉES)
+// 3. RECHERCHE RAPIDE (SAISONS SÉPARÉES)
 // ==========================================
 
 async function searchResults(keyword) {
     try {
-        let asRawResults = await trySearchAS("anime-sama.tv", keyword);
-        if (asRawResults.length === 0) {
-            const domains = await getDomainsList();
-            for (let d of domains.slice(0, 3)) {
-                if (d === "anime-sama.tv") continue;
-                asRawResults = await trySearchAS(d, keyword);
-                if (asRawResults.length > 0) break;
-            }
-        }
-        if (asRawResults.length === 0) return JSON.stringify([]);
+        const { title: wanted, season } = splitSeason(keyword);
+        if (!wanted) return JSON.stringify([]);
+        let works = await searchAnyDomain(keyword);
+        if (!works.length && season) works = await searchAnyDomain(wanted);
 
-        const topAS = asRawResults.slice(0, 3);
-        const expandedAS = (await Promise.all(topAS.map(async (anime) => {
-            try {
-                let baseUrl = anime.href.endsWith('/') ? anime.href : anime.href + '/';
-                const res = await fetchTimeout(baseUrl, { "User-Agent": UA, "Referer": baseUrl }, "GET", null, 3500);
-                const html = await res.text();
+        // L'œuvre demandée d'abord : titre exact, puis autre nom exact, puis début de titre.
+        const rank = w => w.names[0] === wanted ? 0 : w.names.includes(wanted) ? 1 : w.names.some(n => n.startsWith(wanted)) ? 2 : 3;
+        works.sort((a, b) => rank(a) - rank(b));
 
-                const seasonRegex = /panneauAnime\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)/gi;
-                let match, seasons = [], seenUrls = new Set();
+        const expanded = (await Promise.all(works.slice(0, 3).map(async (anime) => {
+            const query = (num) => `?title=${encodeURIComponent(anime.title)}&season=${num}`;
+            const fallback = [{ title: anime.title, image: anime.image, href: `${anime.href}saison1/vostfr/${query(1)}` }];
+            const html = await withTimeout(() => getPage(anime.href), SOURCE_TIMEOUT, "");
+            if (!html) return fallback;
 
-                while ((match = seasonRegex.exec(html)) !== null) {
-                    let tabName = match[1].trim(), tabPath = match[2].trim();
-                    if (tabName.toLowerCase() === 'nom' || tabPath.toLowerCase() === 'url' || tabPath.toLowerCase().includes('scan')) continue;
-
-                    let fullUrl = tabPath.startsWith('http') ? tabPath : baseUrl + tabPath;
-                    if (!fullUrl.endsWith('/')) fullUrl += '/';
-                    if (seenUrls.has(fullUrl)) continue;
-                    seenUrls.add(fullUrl);
-
-                    let cleanLabel = tabName.replace(/\(?(VOSTFR|VF)\)?/i, '').trim();
-                    let sMatch = fullUrl.match(/\/saison(\d+)/i) || cleanLabel.match(/saison\s*(\d+)/i);
-                    let seasonNum = sMatch ? parseInt(sMatch[1], 10) : 1;
-
-                    seasons.push({
-                        title: `${anime.title} — ${cleanLabel}`,
-                        image: anime.image,
-                        href: `${fullUrl}?title=${encodeURIComponent(anime.title)}&season=${seasonNum}`
-                    });
-                }
-                return seasons.length > 0 ? seasons : [{
-                    title: anime.title,
+            const seasons = [], seenUrls = new Set();
+            for (const [, rawName, path] of stripComments(html).matchAll(/panneauAnime\s*\(\s*["']([^"]*?)["']\s*,\s*["']([^"']+)["']\s*\)/gi)) {
+                const name = cleanText(rawName);
+                if (name.toLowerCase() === 'nom' || path.toLowerCase() === 'url' || /scan/i.test(path)) continue;
+                const fullUrl = (path.startsWith('http') ? path : anime.href + path).replace(/\/?$/, '/');
+                if (seenUrls.has(fullUrl)) continue;
+                seenUrls.add(fullUrl);
+                // 0 = film, OAV, hors-série ou version remontée : pas une vraie saison.
+                const num = parseInt((fullUrl.match(/\/saison(\d+)(?:-\d+)?\//i) || [])[1] || "0", 10);
+                seasons.push({
+                    title: `${anime.title} — ${name.replace(/\(?\b(VOSTFR|VF)\b\)?/i, '').trim()}`,
                     image: anime.image,
-                    href: `${baseUrl}saison1/vostfr/?title=${encodeURIComponent(anime.title)}&season=1`
-                }];
-            } catch (e) {
-                return [anime];
+                    href: fullUrl + query(num),
+                    asked: season > 0 && num === season && rank(anime) < 3
+                });
             }
+            return seasons.length ? seasons : fallback;
         }))).flat();
 
-        return JSON.stringify(expandedAS);
+        // « Saison 2 » demandée : elle passe en tête.
+        if (season) expanded.sort((a, b) => !!b.asked - !!a.asked);
+        return JSON.stringify(expanded.map(({ title, image, href }) => ({ title, image, href })));
     } catch (e) {
         return JSON.stringify([]);
     }
 }
 
 // ==========================================
-// 5. DÉTAILS
+// 4. DÉTAILS
 // ==========================================
 
 async function extractDetails(url) {
     try {
-        const cleanUrl = url.split('?')[0];
+        const cleanUrl = currentUrl(url).split('?')[0];
         const parentMatch = cleanUrl.match(/^(https?:\/\/[^\/]+\/catalogue\/[^\/]+\/)/i);
         const detailsUrl = parentMatch ? parentMatch[1] : cleanUrl;
 
@@ -327,59 +313,66 @@ async function extractDetails(url) {
                         html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["'](.+?)["']\s*\/?>/i);
 
         if (descMatch && descMatch[1]) {
-            description = descMatch[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#039;/g, "'").trim();
+            description = cleanText(descMatch[1]);
         }
-        return JSON.stringify([{ description, aliases: "VF-AllInOne v5" }]);
+        return JSON.stringify([{ description, aliases: "VF-AllInOne v6" }]);
     } catch (e) {
-        return JSON.stringify([{ description: "Erreur de chargement", aliases: "VF-AllInOne v5" }]);
+        return JSON.stringify([{ description: "Erreur de chargement", aliases: "VF-AllInOne v6" }]);
     }
 }
 
 // ==========================================
-// 6. ÉPISODES (VÉRIFIE VOSTFR + VF EN PARALLÈLE)
+// 5. ÉPISODES (VOSTFR + VF EN PARALLÈLE)
 // ==========================================
+
+// Adresses VOSTFR / VF / VF2 d'une même saison.
+function languageUrls(seasonUrl) {
+    const current = seasonUrl.match(/\/(vostfr2?|vf\d?|va)\//i);
+    if (!current) return [{ lang: "VOSTFR", url: seasonUrl }];
+    return ["vostfr", "vf", "vf2"].map(l => ({ lang: l.toUpperCase(), url: seasonUrl.replace(current[0], `/${l}/`) }));
+}
 
 async function extractEpisodes(url) {
     try {
-        const baseSeasonUrl = url.split('?')[0].replace(/\/?$/, '/');
-        const titleParam = parseQueryParam(url, "title");
-        const seasonParam = parseInt(parseQueryParam(url, "season") || "1", 10);
+        const baseSeasonUrl = currentUrl(url).split('?')[0].replace(/\/?$/, '/');
+        const seasonParam = parseInt(parseQueryParam(url, "season") || "0", 10);
         const slugMatch = baseSeasonUrl.match(/\/catalogue\/([^\/]+)/i);
-        const searchTitle = titleParam || (slugMatch ? slugMatch[1].replace(/-/g, ' ') : "");
+        const searchTitle = parseQueryParam(url, "title") || (slugMatch ? slugMatch[1].replace(/-/g, ' ') : "");
 
-        const urlsToCheck = new Set([baseSeasonUrl]);
-        const langMatch = baseSeasonUrl.match(/\/(vostfr|vf2|vf|va|vostfr2)\//i);
-        if (langMatch) {
-            const cur = langMatch[1].toLowerCase();
-            urlsToCheck.add(baseSeasonUrl.replace(`/${cur}/`, '/vostfr/'));
-            urlsToCheck.add(baseSeasonUrl.replace(`/${cur}/`, '/vf/'));
-        }
+        const pages = await Promise.all(languageUrls(baseSeasonUrl).slice(0, 2).map(l =>
+            withTimeout(() => fetchAsSeasonData(l.url), SOURCE_TIMEOUT, null)));
 
-        const counts = await Promise.all(Array.from(urlsToCheck).map(async (u) => {
-            try {
-                const info = await fetchAsSeasonData(u);
-                return info ? info.epCount : 0;
-            } catch (e) { return 0; }
+        // Réunit les épisodes des deux langues par nom : l'une peut être en avance sur l'autre.
+        const numbers = new Set(), specials = [];
+        const ordered = pages.filter(Boolean).sort((a, b) => b.labels.length - a.labels.length);
+        ordered.forEach((page, p) => page.labels.forEach((label, i) => {
+            if (!page.arrays.some(a => a[i])) return; // Annoncé, mais aucun lien.
+            if (isNumber(label)) numbers.add(Number(label));
+            else if (!specials.some(s => s.label === label)) {
+                const before = page.labels.slice(0, i).filter(isNumber).map(Number).pop() || 0;
+                specials.push({ label, before, index: i });
+            }
         }));
+        const sorted = [...numbers].sort((a, b) => a - b);
+        // Sagas numérotées dans la suite de la série (One Piece) : numéro absolu, sans saison.
+        const season = sorted.length && sorted[0] > 1 && seasonParam > 1 ? 1 : seasonParam;
+        const link = (label) => `${baseSeasonUrl}?ep=${encodeURIComponent(label)}&title=${encodeURIComponent(searchTitle)}&season=${season}`;
 
-        const totalEpisodes = Math.max(0, ...counts);
-        const results = [];
-        for (let i = 0; i < totalEpisodes; i++) {
-            results.push({
-                title: `Épisode ${i + 1}`,
-                name: `Épisode ${i + 1}`,
-                href: `${baseSeasonUrl}?episode_index=${i}&title=${encodeURIComponent(searchTitle)}&season=${seasonParam}`,
-                number: i + 1
-            });
-        }
-        return JSON.stringify(results);
+        const results = sorted.map(n => ({ title: `Épisode ${n}`, name: `Épisode ${n}`, href: link(String(n)), number: n }));
+        // Un hors-série se place juste après l'épisode qui le précède (1092.01, 1092.02...).
+        const onlySpecials = !sorted.length;
+        specials.forEach((s, k) => results.push({
+            title: s.label, name: s.label, href: link(s.label),
+            number: onlySpecials ? k + 1 : Math.round((s.before + 0.01 * (1 + specials.slice(0, k).filter(x => x.before === s.before).length)) * 100) / 100
+        }));
+        return JSON.stringify(results.sort((a, b) => a.number - b.number));
     } catch (e) {
         return JSON.stringify([]);
     }
 }
 
 // ==========================================
-// 7. EXTRACTEURS DE LECTEURS (VOE AUTO + UQLOAD + SENDVID FIXÉS)
+// 6. EXTRACTEURS DE LECTEURS (VOE AUTO + UQLOAD + SENDVID FIXÉS)
 // ==========================================
 
 async function extractSingleEmbed(embed, origin) {
@@ -388,10 +381,11 @@ async function extractSingleEmbed(embed, origin) {
     let prefix = `[${embed.lang} • ${embed.src}]`;
     let embedOriginMatch = embedUrl.match(/^(https?:\/\/[^\/]+)/i);
     let embedOrigin = embedOriginMatch ? embedOriginMatch[1] + "/" : origin + "/";
+    const pageReferer = embed.referer || origin + "/"; // Page qui intègre le lecteur.
 
     try {
         if (urlLower.includes("sibnet.ru")) {
-            const req = await fetchTimeout(embedUrl, { "Referer": origin + "/", "User-Agent": UA }, "GET", null, 3500, true, "windows-1251");
+            const req = await fetchTimeout(embedUrl, { "Referer": pageReferer, "User-Agent": UA }, "GET", null, 3500, true, "windows-1251");
             const html = req ? await req.text() : "";
             const srcMatch = html.match(/player\.src\s*\(\s*\[\s*\{\s*src\s*:\s*["']([^"']+)["']/i) ||
                              html.match(/src:\s*["']((?:https?:\/\/video\.sibnet\.ru)?\/v\/[^"']+\.(?:mp4|m3u8)[^"']*)["']/i) ||
@@ -410,16 +404,17 @@ async function extractSingleEmbed(embed, origin) {
                 return { title: `${prefix} Sibnet`, streamUrl, headers: { "Referer": embedUrl, "User-Agent": "Mozilla/5.0" }, isMp4: true };
             }
         } else if (urlLower.includes("uqload")) {
-            const req = await fetchTimeout(embedUrl, { "Referer": embedOrigin, "User-Agent": UA }, "GET", null, 3500);
+            // Uqload n'accepte que les sites autorisés : il faut le Referer de la page d'origine.
+            embedUrl = embedUrl.replace(/\/\/(?:www\.)?uqload\.\w+/i, "//uqload.vc");
+            const req = await fetchTimeout(embedUrl, { "Referer": pageReferer, "User-Agent": UA }, "GET", null, 3500);
             const html = await req.text();
-            const mp4Match = html.match(/sources\s*:\s*\[\s*["'](https?:\/\/[^"']+)["']/i) ||
-                             html.match(/file\s*:\s*["'](https?:\/\/[^"']+\.mp4[^"']*)["']/i) ||
-                             html.match(/<source[^>]+src=["'](https?:\/\/[^"']+\.mp4[^"']*)["']/i);
-            if (mp4Match) {
-                return { title: `${prefix} Uqload`, streamUrl: mp4Match[1], headers: { "Referer": embedOrigin, "User-Agent": UA }, isMp4: true };
+            const mp4Match = html.match(/sources\s*:\s*\[\s*["'](https?:\/\/[^"']+)["']/i);
+            const streamUrl = mp4Match ? mp4Match[1] : vidhideExtractor(html);
+            if (streamUrl) {
+                return { title: `${prefix} Uqload`, streamUrl, headers: { "Referer": "https://uqload.vc/", "User-Agent": UA }, isMp4: !streamUrl.includes(".m3u8") };
             }
         } else if (urlLower.includes("sendvid")) {
-            const req = await fetchTimeout(embedUrl, { "Referer": origin + "/", "User-Agent": UA }, "GET", null, 3500);
+            const req = await fetchTimeout(embedUrl, { "Referer": pageReferer, "User-Agent": UA }, "GET", null, 3500);
             const sendHtml = await req.text();
             const mp4Match = sendHtml.match(/video_source\s*=\s*["'](https?:\/\/[^"']+)["']/i) ||
                              sendHtml.match(/<meta[^>]+property=["']og:video["'][^>]+content=["'](https?:\/\/[^"']+)["']/i) ||
@@ -428,7 +423,7 @@ async function extractSingleEmbed(embed, origin) {
                 return { title: `${prefix} Sendvid`, streamUrl: mp4Match[1], headers: { "Referer": embedUrl, "User-Agent": UA }, isMp4: !mp4Match[1].includes(".m3u8") };
             }
         } else if (urlLower.includes("streamtape")) {
-            const stRes = await fetchTimeout(embedUrl, { "Referer": origin + "/", "User-Agent": UA }, "GET", null, 3500);
+            const stRes = await fetchTimeout(embedUrl, { "Referer": pageReferer, "User-Agent": UA }, "GET", null, 3500);
             const stHtml = await stRes.text();
             const robotMatch = stHtml.match(/document\.getElementById\(['"]robotlink['"]\)\.innerHTML\s*=\s*[^;]+\(['"]([^'"]+)['"]\)/i);
             if (robotMatch) {
@@ -450,24 +445,33 @@ async function extractSingleEmbed(embed, origin) {
                 return { title: `${prefix} Lplayer (HLS)`, streamUrl: r.streamUrl, headers: r.headers, isMp4: false };
             }
         } else {
-            // Détection générique : gère TOUS les miroirs VOE (ex: caseyseemavoid.com), Ansembed, Vidhide, SmoothPre
-            let req = await fetchTimeout(embedUrl, { "Referer": origin + "/", "User-Agent": UA }, "GET", null, 3500);
-            let html = await req.text();
-
-            // Suit une éventuelle redirection JS (typique des miroirs VOE)
-            const redirectMatch = html.match(/window\.location\.href\s*=\s*["'](https?:\/\/[^"']+)["']/i);
-            if (redirectMatch && redirectMatch[1]) {
-                embedUrl = redirectMatch[1];
-                req = await fetchTimeout(embedUrl, { "Referer": origin + "/", "User-Agent": UA }, "GET", null, 3500);
-                html = await req.text();
-            }
-
-            // 1) Tente VOE en premier (donne souvent du MP4 ou HLS très stable)
-            const voeStream = voeExtractor(html);
-            if (voeStream) {
-                const isMp4 = !voeStream.includes(".m3u8");
-                return { title: `${prefix} VOE (${isMp4 ? "MP4" : "HLS"})`, streamUrl: voeStream, headers: { "Referer": embedUrl, "User-Agent": UA }, isMp4 };
-            }
+            // VOE change sans cesse de nom (caseyseemavoid.com...) et ce premier saut prend 3 à 4 s.
+            // Tous mènent au même serveur : on l'interroge directement, en parallèle.
+            const voeId = (embedUrl.match(/^https?:\/\/[^\/]+\/e\/(\w+)\/?$/i) || [])[1];
+            const asVoe = (pageHtml, pageUrl) => {
+                const streamUrl = voeExtractor(pageHtml);
+                if (!streamUrl) return null;
+                const isMp4 = !streamUrl.includes(".m3u8");
+                return { title: `${prefix} VOE (${isMp4 ? "MP4" : "HLS"})`, streamUrl, headers: { "Referer": pageUrl, "User-Agent": UA }, isMp4 };
+            };
+            let html = "";
+            const direct = async () => {
+                if (!voeId) return null;
+                const pageUrl = `https://${voeHost}/e/${voeId}`;
+                return asVoe(await getPage(pageUrl, pageReferer), pageUrl);
+            };
+            const viaMirror = async () => {
+                html = await getPage(embedUrl, pageReferer);
+                const target = (html.match(/window\.location\.href\s*=\s*["'](https?:\/\/[^"']+)["']/i) || [])[1];
+                if (target) {
+                    if (voeId) voeHost = target.split("/")[2];
+                    embedUrl = target;
+                    html = await getPage(target, pageReferer);
+                }
+                return asVoe(html, embedUrl);
+            };
+            const voe = await firstValid([direct, viaMirror]);
+            if (voe) return voe;
 
             // 2) Sinon tente Vidhide / Ansembed / SmoothPre
             if (html.includes('/vidhide/') || html.includes('smoothpre') || html.includes('eval(function(p,a,c,k,e,d)') || html.includes('.m3u8')) {
@@ -483,111 +487,82 @@ async function extractSingleEmbed(embed, origin) {
 }
 
 // ==========================================
-// 8. LECTEUR MULTISTREAM PARALLÈLE
+// 7. LECTEUR MULTISTREAM PARALLÈLE
 // ==========================================
+
+// Écarte un flux seulement s'il est mort de façon certaine (404, 403, 410).
+async function isAlive(stream) {
+    const dead = res => [403, 404, 410].includes(res.status);
+    const get = (url, method) => fetchTimeout(url, stream.headers || {}, method, null, CHECK_TIMEOUT);
+    const resolve = (path, base) => /^https?:/i.test(path) ? path
+        : path.startsWith("//") ? "https:" + path
+        : path.startsWith("/") ? base.match(/^https?:\/\/[^\/]+/i)[0] + path
+        : base.split("?")[0].replace(/[^\/]*$/, "") + path;
+    if (!stream.streamUrl.includes(".m3u8")) return true; // MP4 : pas de test sans risque de tout télécharger.
+    let url = stream.streamUrl;
+    for (let depth = 0; depth < 2; depth++) {
+        const res = await get(url, "GET");
+        if (dead(res)) return false;
+        const next = (await res.text()).split("\n").map(x => x.trim()).find(x => x && !x.startsWith("#"));
+        if (!next) return true;
+        url = resolve(next, url);
+        if (!/\.m3u8/i.test(url)) break;
+    }
+    const segment = await get(url, "HEAD");
+    return ![404, 410].includes(segment.status); // Certains serveurs refusent HEAD (403, 405) sans être morts.
+}
 
 async function extractStreamUrl(url) {
     try {
-        const epIndex = parseInt(parseQueryParam(url, "episode_index") || "0", 10);
-        const titleParam = parseQueryParam(url, "title");
-        const seasonParam = parseInt(parseQueryParam(url, "season") || "1", 10);
-        const cleanUrl = url.split('?')[0];
-        const originMatch = cleanUrl.match(/^(https?:\/\/[^\/]+)/i);
-        const origin = originMatch ? originMatch[1] : "https://anime-sama.tv";
+        const pageUrl = currentUrl(url).split('?')[0];
+        const label = parseQueryParam(url, "ep");
+        const oldIndex = parseQueryParam(url, "episode_index"); // Liens enregistrés avant la v6.
+        const season = parseInt(parseQueryParam(url, "season") || "0", 10);
+        const title = parseQueryParam(url, "title");
 
-        let langsToFetch = [];
-        let langMatch = cleanUrl.match(/\/(vostfr|vf2|vf|va|vostfr2)\//i);
-        if (langMatch) {
-            let currentLang = langMatch[1].toLowerCase();
-            langsToFetch = [
-                { lang: "VF", url: cleanUrl.replace(`/${currentLang}/`, '/vf/') },
-                { lang: "VF2", url: cleanUrl.replace(`/${currentLang}/`, '/vf2/') },
-                { lang: "VOSTFR", url: cleanUrl.replace(`/${currentLang}/`, '/vostfr/') }
-            ];
-            let seen = {};
-            langsToFetch = langsToFetch.filter(l => { if (seen[l.url]) return false; seen[l.url] = 1; return true; });
-        } else {
-            langsToFetch = [{ lang: "VOSTFR", url: cleanUrl }];
-        }
+        const fromAnimeSama = async ({ lang, url }) => {
+            const data = await fetchAsSeasonData(url);
+            // Les langues n'ont pas toujours la même liste : on cherche l'épisode par son nom.
+            const index = label ? data.labels.indexOf(label) : parseInt(oldIndex || "0", 10);
+            if (index < 0) return [];
+            const entries = [...new Set(data.arrays.map(a => a[index]).filter(Boolean))];
+            return (await Promise.all(entries.map(async entry => {
+                try {
+                    if (!entry.startsWith("lien:")) return entry;
+                    const api = `${asBase}/api/lien.php?j=${encodeURIComponent(data.jeton)}&l=${encodeURIComponent(entry.slice(5))}`;
+                    return JSON.parse(await getPage(api, url)).u;
+                } catch (e) { return ""; }
+            }))).filter(u => /^https?:/i.test(u)).map(u => ({ url: u, lang, src: "AS" }));
+        };
+        // Un film ou un hors-série n'a pas d'équivalent sûr sur Vostfree : on ne devine pas.
+        const fromVostfree = () => title && season > 0 && isNumber(label) ? fetchVostfreeEmbeds(title, season, Number(label)) : [];
 
-        const slugMatch = cleanUrl.match(/\/catalogue\/([^\/]+)/i);
-        const searchTitle = titleParam || (slugMatch ? slugMatch[1].replace(/-/g, ' ') : "");
+        // Chaque source avance seule, jusqu'aux flux : une source lente ne retient pas les autres.
+        const seenEmbeds = new Set();
+        const sources = [...languageUrls(pageUrl).map(l => () => fromAnimeSama(l)), fromVostfree];
+        const streams = [];
+        const all = Promise.all(sources.map(async source => {
+            const embeds = (await withTimeout(source, SOURCE_TIMEOUT, [])).filter(e => !seenEmbeds.has(e.url) && seenEmbeds.add(e.url));
+            await Promise.all(embeds.map(async embed => {
+                const stream = await withTimeout(() => extractSingleEmbed(embed, asBase), PLAYER_TIMEOUT, null);
+                if (!stream || !/^https?:/i.test(stream.streamUrl || "")) return;
+                if (await withTimeout(() => isAlive(stream), CHECK_TIMEOUT, true)) streams.push(stream);
+            }));
+        }));
+        await withTimeout(() => all, ENOUGH_TIMEOUT, null);
+        if (!streams.length) await all; // Rien encore : on laisse à chaque source tout son temps.
 
-        const [asEmbeds, vfWsEmbeds, vaEmbeds] = await Promise.all([
-            (async () => {
-                const found = [];
-                await Promise.all(langsToFetch.map(async (l) => {
-                    try {
-                        const data = await fetchAsSeasonData(l.url);
-                        const resolveTasks = [];
-                        for (let entries of data.arrays) {
-                            if (epIndex >= entries.length) continue;
-                            let rawEntry = entries[epIndex];
-                            if (rawEntry.startsWith('http')) {
-                                found.push({ url: rawEntry, lang: l.lang, src: "AS" });
-                            } else if (rawEntry.indexOf('lien:') === 0 && data.jeton) {
-                                let lienId = rawEntry.slice(5);
-                                let apiUrl = `${origin}/api/lien.php?j=${encodeURIComponent(data.jeton)}&l=${encodeURIComponent(lienId)}`;
-                                resolveTasks.push((async () => {
-                                    try {
-                                        const apiRes = await fetchTimeout(apiUrl, { "User-Agent": UA, "Referer": l.url }, "GET", null, 2500);
-                                        const json = JSON.parse(await apiRes.text());
-                                        if (json && json.u && String(json.u).startsWith('http')) {
-                                            found.push({ url: json.u, lang: l.lang, src: "AS" });
-                                        }
-                                    } catch (e) {}
-                                })());
-                            }
-                        }
-                        await Promise.all(resolveTasks);
-                    } catch (e) {}
-                }));
-                return found;
-            })(),
-            searchTitle ? fetchVostfreeEmbeds(searchTitle, seasonParam, epIndex + 1) : Promise.resolve([]),
-            searchTitle ? fetchVoirAnimeEmbeds(searchTitle, seasonParam, epIndex + 1) : Promise.resolve([])
-        ]);
-
-        const allEmbeds = asEmbeds.concat(vfWsEmbeds, vaEmbeds);
-        const uniqueEmbeds = [];
-        const seenEmbedUrls = new Set();
-        for (let e of allEmbeds) {
-            if (!seenEmbedUrls.has(e.url)) {
-                seenEmbedUrls.add(e.url);
-                uniqueEmbeds.push(e);
-            }
-        }
-
-        const extracted = await Promise.all(uniqueEmbeds.map(e => extractSingleEmbed(e, origin)));
-        const validStreams = extracted.filter(s =>
-            s && s.streamUrl && (
-                s.streamUrl.includes('.mp4') ||
-                s.streamUrl.includes('.m3u8') ||
-                s.title.includes('Sibnet') ||
-                s.title.includes('Streamtape') ||
-                s.title.includes('Uqload') ||
-                s.title.includes('Sendvid')
-            )
-        );
-
-        const uniqueStreams = [];
-        const seenStreamUrls = new Set();
-        for (let s of validStreams) {
-            if (!seenStreamUrls.has(s.streamUrl)) {
-                seenStreamUrls.add(s.streamUrl);
-                uniqueStreams.push({ title: s.title, streamUrl: s.streamUrl, headers: s.headers, _isMp4: s.isMp4 });
-            }
-        }
-
-        // Tri : VF d'abord, puis MP4 (Sibnet/Uqload/Sendvid/VOE) avant HLS (Ansembed/Vidhide)
-        uniqueStreams.sort((a, b) => {
-            const aVf = a.title.includes("[VF") ? 0 : 1;
-            const bVf = b.title.includes("[VF") ? 0 : 1;
-            if (aVf !== bVf) return aVf - bVf;
-            return (a._isMp4 ? 0 : 1) - (b._isMp4 ? 0 : 1);
+        const seenStreams = new Set();
+        const unique = [...streams].filter(s => !seenStreams.has(s.streamUrl) && seenStreams.add(s.streamUrl));
+        // VF d'abord, puis MP4 avant HLS.
+        const order = s => (s.title.includes("[VF") ? 0 : 2) + (s.isMp4 ? 0 : 1);
+        unique.sort((a, b) => order(a) - order(b));
+        // Deux serveurs de même nom seraient regroupés par MiruShin : on les numérote.
+        const names = {};
+        const finalStreams = unique.map(({ title, streamUrl, headers }) => {
+            names[title] = (names[title] || 0) + 1;
+            return { title: names[title] > 1 ? `${title} #${names[title]}` : title, streamUrl, headers };
         });
-
-        const finalStreams = uniqueStreams.map(({ title, streamUrl, headers }) => ({ title, streamUrl, headers }));
         return JSON.stringify(finalStreams.length > 0 ? { type: "servers", streams: finalStreams } : { type: "none" });
     } catch (e) {
         return JSON.stringify({ type: "none" });
