@@ -370,7 +370,9 @@ async function searchResults(keyword) {
             title: g.title,
             image: g.image,
             href: encodeHref([...g.refs, ["title", g.title], ...(g.aliases.length ? [["aliases", g.aliases.join("\n")]] : [])]),
-            readingDirection: g.readingDirection
+            readingDirection: g.readingDirection,
+            // Aide MiruShin à reconnaître l'œuvre. Un nom porté par un autre résultat serait ambigu.
+            aliases: g.aliases.filter(name => !groups.some(other => other !== g && fold(other.title) === fold(name)))
         }));
 }
 

@@ -145,7 +145,8 @@ async function searchAS(base, keyword) {
             title,
             image: image.startsWith("/") ? base + image : image,
             href: url,
-            names: [title, ...aliases.split(/,\s*/)].map(normalizeStr).filter(Boolean)
+            names: [title, ...aliases.split(/,\s*/)].map(normalizeStr).filter(Boolean),
+            aliases: aliases.split(/,\s*/).filter(Boolean)
         });
     }
     return results;
@@ -265,6 +266,19 @@ async function fetchVostfreeEmbeds(title, season, epNumber) {
 // 3. RECHERCHE RAPIDE (SAISONS SÉPARÉES)
 // ==========================================
 
+// Autres noms d'une saison, pour que MiruShin l'associe à la bonne fiche : AniList a une
+// fiche par saison (« Jujutsu Kaisen 2nd Season »), le site une fiche pour toutes.
+function seasonAliases(anime, works, num) {
+    const others = new Set(works.filter(w => w !== anime).map(w => w.names[0]));
+    const bases = [anime.title, ...anime.aliases].filter(name => {
+        const key = normalizeStr(name);
+        return key && !others.has(key) && !splitSeason(name).season && !/\b(?:films?|movies?|oav|ova|specials?)\b/.test(key);
+    });
+    if (num === 1) return bases.slice(0, 5);
+    const ordinal = num + (num === 2 ? "nd" : num === 3 ? "rd" : "th");
+    return bases.slice(0, 2).flatMap(name => [`${name} Season ${num}`, `${name} ${ordinal} Season`]);
+}
+
 async function searchResults(keyword) {
     try {
         const { title: wanted, season } = splitSeason(keyword);
@@ -299,6 +313,7 @@ async function searchResults(keyword) {
                     title: `${anime.title} — ${name.replace(/\(?\b(VOSTFR|VF)\b\)?/i, '').trim()}`,
                     image: anime.image,
                     href: fullUrl + query(num),
+                    aliases: num > 0 && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
                     asked: season > 0 && num === season && rank(anime) < 3
                 });
             }
@@ -307,7 +322,7 @@ async function searchResults(keyword) {
 
         // « Saison 2 » demandée : elle passe en tête.
         if (season) expanded.sort((a, b) => !!b.asked - !!a.asked);
-        return JSON.stringify(expanded.map(({ title, image, href }) => ({ title, image, href })));
+        return JSON.stringify(expanded.map(({ title, image, href, aliases = [] }) => ({ title, image, href, aliases })));
     } catch (e) {
         return JSON.stringify([]);
     }
