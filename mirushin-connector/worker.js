@@ -14,7 +14,7 @@
  * Facultatives
  *   ADDON_NAME, LIST_PATH (page affichée sans recherche), IMAGE_HOSTS (hôtes d'images
  *   supplémentaires, séparés par des virgules, ou *), MEDIA_TYPE (manga | manhwa | manhua),
- *   READING_DIRECTION (ltr | rtl)
+ *   READING_DIRECTION (ltr | rtl), IMG_ALLOWED_HOSTS (domaines ajoutés à IMG_HOSTS)
  *
  * Deux syntaxes pour les variables *_REGEX
  *   Regex : <a href="(?<url>[^"]+)" title="(?<title>[^"]+)">
@@ -32,6 +32,7 @@ const DEFAULTS = {
   CHAPTER_REGEX: '',
   IMAGE_REGEX: '',
   IMAGE_HOSTS: '',
+  IMG_ALLOWED_HOSTS: '',
   CLASSIFICATION: 'unknown',
   MEDIA_TYPE: 'manga',
   READING_DIRECTION: 'ltr',
@@ -45,8 +46,19 @@ const FIELDS = {
 const RATINGS = ['general', 'teen', 'mature', 'explicit', 'unknown', 'prohibited'];
 const TYPES = ['manga', 'manhwa', 'manhua'];
 const CATALOG_ID = 'library';
+/**
+ * Domaines (et sous-domaines) que la route /img peut relayer. Pour ajouter une source :
+ * une ligne ici, ou la variable IMG_ALLOWED_HOSTS (séparés par des virgules).
+ */
+const IMG_HOSTS = [
+  'sushiscan.net',
+  'mangadex.org',
+  'mangadex.network',
+];
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+/** Sans Referer, on s'identifie honnêtement : MangaDex bloque les faux navigateurs. */
+const CONNECTOR_AGENT = 'mirushin-connector/1.0';
 const IMAGE_MIMES = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
   webp: 'image/webp', gif: 'image/gif', avif: 'image/avif',
@@ -240,13 +252,19 @@ async function pages(cfg, id, _extra, origin) {
 }
 
 /**
- * Route du module JS : /img?url=<image>&ref=<page>. Limitée à BASE_URL, ses
- * sous-domaines et aux hôtes nommés dans IMAGE_HOSTS, même si celle-ci contient *.
+ * Route des modules JS : /img?url=<image>&ref=<page>. Limitée à IMG_HOSTS.
+ * Sans ref : Referer de BASE_URL pour ce site, aucun Referer pour les autres
+ * (MangaDex remplace l'image si le Referer est étranger).
  */
 function moduleImage(params, cfg) {
+  const own = { ...cfg, IMAGE_HOSTS: '' };
+  const allowed = { ...cfg, IMAGE_HOSTS: [...IMG_HOSTS, cfg.IMG_ALLOWED_HOSTS].join(',') };
   const ref = httpUrl(params.get('ref'));
-  const referer = ref && cfg.BASE_URL && hostAllowed(ref, cfg, false) ? ref.href : cfg.BASE_URL;
-  return proxyImage(params.get('url'), cfg, referer, false);
+  const image = httpUrl(params.get('url'));
+  let referer = '';
+  if (ref && hostAllowed(ref, allowed, false)) referer = ref.href;
+  else if (image && hostAllowed(image, own, false)) referer = cfg.BASE_URL;
+  return proxyImage(params.get('url'), allowed, referer, false);
 }
 
 async function proxyImage(raw, cfg, referer = cfg.BASE_URL, anyHost = true) {
@@ -294,7 +312,11 @@ async function fetchUpstream(target, cfg, accept, ttl, image, referer = cfg.BASE
     try {
       response = await fetch(url, {
         redirect: 'manual',
-        headers: { 'User-Agent': USER_AGENT, Referer: referer, Accept: accept },
+        headers: {
+          'User-Agent': referer ? USER_AGENT : CONNECTOR_AGENT,
+          ...(referer && { Referer: referer }),
+          Accept: accept,
+        },
         signal: AbortSignal.timeout(20000),
         cf: { cacheTtlByStatus: { '200-299': ttl, '300-599': 0 } },
       });
