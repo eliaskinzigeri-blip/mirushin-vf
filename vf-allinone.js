@@ -295,16 +295,41 @@ function seasonPanels(html, base) {
     return panels;
 }
 
-// Numéro unique par section, pour un sélecteur de saisons : les vraies saisons gardent le leur,
-// le reste (films, OAV...) est rangé après, à partir de 101.
-function numberedPanels(html, base) {
-    const used = new Set();
-    let extra = 100;
-    return seasonPanels(html, base).map(panel => {
-        const season = panel.num > 0 && !used.has(panel.num) ? panel.num : ++extra;
-        used.add(season);
-        return { ...panel, season };
-    });
+// Range les sections d'une fiche en œuvres : les vraies saisons ensemble, les Kai ensemble,
+// et une œuvre par film, OAV ou version à part. [{ part, kind, name, panels }]
+function worksOf(html, base) {
+    const panels = seasonPanels(html, base), works = [];
+    // « Saison 4 Partie 2 » (saison4-2) suit la saison 4 ; les autres doublons sont des versions à part.
+    const used = new Set(), main = [], rest = [];
+    for (const panel of panels) {
+        const isPart = panel.num > 0 && used.has(panel.num) && /\b(?:partie|part|cour)\b/i.test(panel.name);
+        if (panel.num > 0 && !/\bkai\b/i.test(panel.name) && (!used.has(panel.num) || isPart)) {
+            used.add(panel.num);
+            main.push(panel);
+        } else rest.push(panel);
+    }
+    const number = list => {
+        const own = new Set(list.map(p => p.num)).size === list.length && list.every(p => p.num > 0);
+        return list.map((p, i) => ({ ...p, season: own ? p.num : i + 1 }));
+    };
+    if (main.length) works.push({ part: "main", kind: "main", name: "", panels: number(main) });
+    const kai = rest.filter(p => /\bkai\b.*\b(?:saga|saison|arc)\b/i.test(p.name));
+    if (kai.length) works.push({ part: "kai", kind: "extra", name: "Kai", panels: kai.map((p, i) => ({ ...p, season: i + 1, name: p.name.replace(/^kai\s*[-–—:]*\s*/i, "") })) });
+    for (const panel of rest.filter(p => !kai.includes(p))) {
+        works.push({ part: panel.url.replace(/^.*?\/catalogue\/[^\/]+\//i, ""), kind: /\bfilms?\b/i.test(panel.name) && !/\bkai\b/i.test(panel.name) ? "film" : "extra", name: panel.name, panels: [{ ...panel, season: 1 }] });
+    }
+    return works;
+}
+
+// Une entrée par film : une section « Films » en contient souvent plusieurs, chacun avec son nom.
+async function splitFilms(works) {
+    return (await Promise.all(works.map(async (work) => {
+        if (work.kind !== "film") return [work];
+        const pages = await Promise.all(languageUrls(work.panels[0].url).slice(0, 2).map(l => withTimeout(() => fetchAsSeasonData(l.url), SOURCE_TIMEOUT, null)));
+        const labels = [...new Set(pages.filter(Boolean).flatMap(p => p.labels.filter((_, i) => p.arrays.some(a => a[i]))))];
+        const generic = work.name.replace(/^films?\s*[-–—:]*\s*/i, "");
+        return labels.length ? labels.map(label => ({ ...work, film: label, name: isNumber(label) ? (labels.length > 1 || !generic ? `Film ${label}` : generic) : label.replace(/\s*\((?:après|apres|avant)[^)]*\)\s*$/i, "") })) : [work];
+    }))).flat();
 }
 
 // Ressemblance entre deux titres normalisés, de 0 à 1 (mots en commun ou fautes de frappe).
@@ -322,13 +347,16 @@ function similarity(a, b) {
     return Math.max(common / new Set([...wordsA, ...wordsB]).size, 1 - row[b.length] / Math.max(a.length, b.length, 1));
 }
 
-const seriesHref = anime => `${anime.href}?series=1&title=${encodeURIComponent(anime.title)}`;
+const seriesHref = (anime, work) => `${anime.href}?series=1&title=${encodeURIComponent(anime.title)}` +
+    (work ? `&part=${encodeURIComponent(work.part)}` : "") + (work && work.film ? `&film=${encodeURIComponent(work.film)}` : "");
 
 async function searchResults(keyword) {
     try {
         const { title: wanted, season } = splitSeason(keyword);
         if (!wanted) return JSON.stringify([]);
-        let works = await searchAnyDomain(keyword);
+        // « One Piece — RED » : titre donné par ce module à un film ou à un Kai. On cherche l'œuvre.
+        const parent = String(keyword).split(" — ");
+        let works = await searchAnyDomain(parent[0]);
         // Rien : on retente sans la saison ni la ponctuation, puis sans le sous-titre.
         const main = normalizeStr(String(keyword).split(/:\s+|\s+[-–—~]/)[0]);
         for (const retry of new Set([wanted, main])) {
@@ -344,23 +372,34 @@ async function searchResults(keyword) {
 
         const expanded = (await Promise.all(works.slice(0, 3).map(async (anime) => {
             const query = (num) => `?title=${encodeURIComponent(anime.title)}&season=${num}`;
-            // L'œuvre entière, pour les lecteurs qui savent regrouper les saisons. Ignoré par les autres.
-            const series = { title: anime.title, href: seriesHref(anime), image: anime.image, aliases: anime.aliases.slice(0, 5) };
-            const fallback = [{ series, title: anime.title, image: anime.image, href: `${anime.href}saison1/vostfr/${query(1)}` }];
             const html = await withTimeout(() => cached(anime.href, () => getPage(anime.href)), SOURCE_TIMEOUT, "");
-            if (!html) return fallback;
-
-            const seasons = numberedPanels(html, anime.href).map(({ name, url, num, season: position }) => ({
-                title: `${anime.title} — ${name}`,
-                image: anime.image,
-                href: url + query(num),
-                aliases: num > 0 && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
-                series,
-                season: position,
-                seasonName: name,
-                asked: season > 0 && num === season && rank(anime) < 3
-            }));
-            return seasons.length ? seasons : fallback;
+            if (!html) {
+                const series = { title: anime.title, href: seriesHref(anime), image: anime.image, aliases: anime.aliases.slice(0, 5) };
+                return [{ series, title: anime.title, image: anime.image, href: `${anime.href}saison1/vostfr/${query(1)}` }];
+            }
+            const parts = worksOf(html, anime.href);
+            // Les noms des films demandent une page de plus : seulement pour l'œuvre demandée.
+            const all = rank(anime) < 3 || works.length === 1 ? await splitFilms(parts) : parts;
+            return all.flatMap(work => {
+                const alone = all.length === 1;
+                const workTitle = work.kind === "main" || alone ? anime.title
+                    : normalizeStr(work.name).startsWith(normalizeStr(anime.title)) ? work.name : `${anime.title} — ${work.name}`;
+                // L'œuvre, pour les lecteurs qui savent regrouper les saisons. Ignoré par les autres.
+                const series = {
+                    title: workTitle, kind: work.kind, name: work.name, parent: anime.title, href: seriesHref(anime, work), image: anime.image,
+                    aliases: work.kind === "main" || alone ? anime.aliases.slice(0, 5) : []
+                };
+                return work.panels.map(({ name, url, num, season: position }) => ({
+                    title: work.kind === "main" ? `${anime.title} — ${name}` : work.panels.length > 1 ? `${workTitle} — ${name}` : workTitle,
+                    image: anime.image,
+                    href: url + query(num) + (work.film ? `&film=${encodeURIComponent(work.film)}` : ""),
+                    aliases: work.kind === "main" && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
+                    series,
+                    season: position,
+                    seasonName: work.film ? work.name : name,
+                    asked: season > 0 && work.kind === "main" && num === season && rank(anime) < 3
+                }));
+            });
         }))).flat();
 
         // « Saison 2 » demandée : elle passe en tête.
@@ -392,7 +431,7 @@ async function extractDetails(url) {
         const title = cleanText((html.match(/<h[1-4][^>]*id=["']titreOeuvre["'][^>]*>([\s\S]*?)<\/h[1-4]>/i) || [])[1]) || parseQueryParam(url, "title");
         const image = cleanText((html.match(/id=["']coverOeuvre["'][^>]*\bsrc=["']([^"']+)["']/i) ||
                                  html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) || [])[1]);
-        const seasons = numberedPanels(html, detailsUrl).map(({ season, name }) => ({ number: season, name }));
+        const seasons = seriesPanels(url, html, detailsUrl).map(({ season, name }) => ({ number: season, name }));
         return JSON.stringify([{ title, image, description, aliases: "VF-AllInOne v7", seasons }]);
     } catch (e) {
         return JSON.stringify([{ description: "Erreur de chargement", aliases: "VF-AllInOne v7" }]);
@@ -410,13 +449,22 @@ function languageUrls(seasonUrl) {
     return ["vostfr", "vf", "vf2"].map(l => ({ lang: l.toUpperCase(), url: seasonUrl.replace(current[0], `/${l}/`) }));
 }
 
+// Sections de l'œuvre désignée par une adresse « ?series=1&part=... ». Sans part : l'œuvre principale.
+function seriesPanels(url, html, base) {
+    const works = worksOf(html, base), part = parseQueryParam(url, "part");
+    const work = part ? works.find(w => w.part === part) : works[0];
+    return work ? work.panels : [];
+}
+
 // Tous les épisodes de toutes les saisons, chacun avec sa saison.
 async function extractSeriesEpisodes(url) {
     const base = currentUrl(url).split('?')[0].replace(/\/?$/, '/');
     const title = encodeURIComponent(parseQueryParam(url, "title"));
     const html = await withTimeout(() => cached(base, () => getPage(base)), SOURCE_TIMEOUT, "");
-    const lists = await Promise.all(numberedPanels(html, base).map(async ({ url, name, num, season }) =>
-        JSON.parse(await seasonEpisodes(`${url}?title=${title}&season=${num}`, 1))
+    const film = parseQueryParam(url, "film");
+    const panels = seriesPanels(url, html, base);
+    const lists = await Promise.all(panels.map(async ({ url, name, num, season }) =>
+        JSON.parse(await seasonEpisodes(`${url}?title=${title}&season=${num}${film ? `&film=${encodeURIComponent(film)}` : ""}`, panels.length > 2 ? 1 : 2))
             .map(episode => ({ ...episode, season, seasonName: name }))));
     return JSON.stringify(lists.flat());
 }
@@ -463,6 +511,8 @@ async function seasonEpisodes(url, languages) {
             title: s.label, name: s.label, href: link(s.label),
             number: onlySpecials ? k + 1 : Math.round((s.before + 0.01 * (1 + specials.slice(0, k).filter(x => x.before === s.before).length)) * 100) / 100
         }));
+        const film = parseQueryParam(url, "film");
+        if (film) return JSON.stringify(results.filter(e => e.title === film || e.title === `Épisode ${film}`).slice(0, 1).map(e => ({ ...e, number: 1 })));
         return JSON.stringify(results.sort((a, b) => a.number - b.number));
     } catch (e) {
         return JSON.stringify([]);
