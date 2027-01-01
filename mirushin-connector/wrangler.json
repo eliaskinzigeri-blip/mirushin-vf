@@ -1,0 +1,19 @@
+{
+  "name": "mirushin-connector",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "vars": {
+    "ADDON_NAME": "SushiScan",
+    "BASE_URL": "https://sushiscan.net/",
+    "CHAPTER_REGEX": "css: #chapterlist li => number=.chapternum@text; title=.chapternum@text; url=a@href",
+    "CLASSIFICATION": "teen",
+    "IMAGE_HOSTS": "*",
+    "IMAGE_REGEX": "\"(?<url>https?:\\\\\\/\\\\\\/[^\"]+\\.(?:jpg|jpeg|png|webp))\"",
+    "LIST_PATH": "/catalogue/",
+    "MEDIA_TYPE": "manga",
+    "READING_DIRECTION": "rtl",
+    "SEARCH_PATH": "/?s={query}",
+    "SERIES_REGEX": "css: .bs .bsx => title=a@title; url=a@href; cover=img@data-src|src"
+  }
+}
