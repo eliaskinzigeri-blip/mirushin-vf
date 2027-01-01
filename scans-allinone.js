@@ -401,7 +401,9 @@ async function extractChapters(href) {
         for (const item of items) {
             if (!item.ref || !item.title) continue;
             const number = parseFloat(String(item.number ?? "").replace(",", "."));
-            const volume = parseFloat(String(item.volume ?? "").replace(",", "."));
+            // Une source peut ne donner « Volume 3 » que dans le titre.
+            const named = (item.title.match(/^\s*(?:volume|tome|vol\.?)\s*(\d+(?:[.,]\d+)?)\s*$/i) || [])[1];
+            const volume = parseFloat(String(item.volume ?? named ?? "").replace(",", "."));
             // Un tome complet n'est pas un chapitre : les deux sont numérotés à part.
             const isChapter = !isNaN(number), isVolume = !isChapter && !isNaN(volume);
             const key = isChapter ? "c" + number : isVolume ? "v" + volume : `${provider.id}~${item.ref}`;
@@ -409,16 +411,23 @@ async function extractChapters(href) {
             const chapter = {
                 title: item.title.slice(0, 300),
                 href: encodeHref([[provider.id, item.ref]]),
-                language: "fr",
-                translation: provider.name
+                language: "fr"
+                // Pas de nom de source : MiruShin y verrait deux traductions à choisir, alors
+                // qu'elles forment une seule liste.
             };
             if (isChapter) chapter.number = String(number);
             if (isVolume) chapter.volume = String(volume);
             merged.set(key, { chapter, group: isVolume ? 0 : isChapter ? 1 : 2, order: isVolume ? volume : isChapter ? number : 0 });
         }
     }
+    // Les sources se complètent : un tome ne sert que s'il manque des chapitres, sinon il répète
+    // la même histoire. Vérifié sur 16 mangas : 15 ont tous leurs chapitres, un n'a que des tomes.
+    const numbers = [...merged.values()].filter(e => e.group === 1).map(e => e.order).sort((a, b) => a - b);
+    const complete = numbers.length > 0 && numbers[0] <= 1 && numbers.every((n, i) => !i || n - numbers[i - 1] <= 1);
+
     // Ordre de lecture : tomes, chapitres, puis hors-série.
     return [...merged.values()]
+        .filter(entry => entry.group !== 0 || !complete)
         .sort((a, b) => a.group - b.group || a.order - b.order)
         .map(entry => entry.chapter)
         .slice(-MAX_CHAPTERS);
