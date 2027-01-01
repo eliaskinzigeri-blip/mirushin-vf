@@ -1,17 +1,17 @@
 {
   "sourceName": "SushiScan",
-  "iconUrl": "https://sushiscan.net/wp-content/uploads/cropped-IconSushiScan-192x192.png",
+  "iconUrl": "https://mirushin-connector.naelkinziger.workers.dev/img?url=https%3A%2F%2Fsushiscan.net%2Fwp-content%2Fuploads%2Fcropped-IconSushiScan-192x192.png&ref=https%3A%2F%2Fsushiscan.net%2F",
   "author": {
     "name": "eliaskinzigeri-blip"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "language": "French",
   "type": "manga/manhwa/manhua/comic",
   "classification": "teen",
   "readingDirection": "rtl",
   "baseUrl": "https://sushiscan.net",
   "searchBaseUrl": "https://sushiscan.net/?s=%s",
-  "pageHosts": ["c.sushiscan.net", "c1.sushiscan.net"],
+  "pageHosts": ["mirushin-connector.naelkinziger.workers.dev"],
   "scriptUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/sushiscan.js",
   "asyncJS": true
 }

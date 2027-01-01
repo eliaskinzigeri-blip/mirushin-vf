@@ -88,6 +88,7 @@ async function route(url, cfg) {
   if (url.pathname === '/manifest.json') return json(manifest(cfg), 200, 60);
   if (url.pathname === '/mirushin/v1/capabilities.json') return json(capabilities(cfg), 200, 60);
   if (url.pathname === '/proxy') return proxyImage(url.searchParams.get('url'), cfg);
+  if (url.pathname === '/img') return moduleImage(url.searchParams, cfg);
 
   // Les ressources sont aussi servies à la racine, format Stremio de base.
   const match = url.pathname.match(
@@ -238,12 +239,22 @@ async function pages(cfg, id, _extra, origin) {
   };
 }
 
-async function proxyImage(raw, cfg) {
+/**
+ * Route du module JS : /img?url=<image>&ref=<page>. Limitée à BASE_URL, ses
+ * sous-domaines et aux hôtes nommés dans IMAGE_HOSTS, même si celle-ci contient *.
+ */
+function moduleImage(params, cfg) {
+  const ref = httpUrl(params.get('ref'));
+  const referer = ref && cfg.BASE_URL && hostAllowed(ref, cfg, false) ? ref.href : cfg.BASE_URL;
+  return proxyImage(params.get('url'), cfg, referer, false);
+}
+
+async function proxyImage(raw, cfg, referer = cfg.BASE_URL, anyHost = true) {
   if (!cfg.BASE_URL) throw new HttpError(503, 'BASE_URL doit être configurée');
   const target = httpUrl(raw);
   if (!target) throw new HttpError(400, 'Paramètre url invalide');
   const { response, url } = await fetchUpstream(
-    target, cfg, 'image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5', 86400, true,
+    target, cfg, 'image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5', 86400, anyHost, referer,
   );
   let mime = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
   if (mime === 'image/jpg') mime = 'image/jpeg';
@@ -273,7 +284,7 @@ async function fetchHtml(target, cfg) {
 }
 
 /** Suit les redirections à la main pour vérifier l'hôte à chaque étape. */
-async function fetchUpstream(target, cfg, accept, ttl, image) {
+async function fetchUpstream(target, cfg, accept, ttl, image, referer = cfg.BASE_URL) {
   let url = target;
   for (let hop = 0; hop < 5; hop++) {
     if (!hostAllowed(url, cfg, image)) {
@@ -283,7 +294,7 @@ async function fetchUpstream(target, cfg, accept, ttl, image) {
     try {
       response = await fetch(url, {
         redirect: 'manual',
-        headers: { 'User-Agent': USER_AGENT, Referer: cfg.BASE_URL, Accept: accept },
+        headers: { 'User-Agent': USER_AGENT, Referer: referer, Accept: accept },
         signal: AbortSignal.timeout(20000),
         cf: { cacheTtlByStatus: { '200-299': ttl, '300-599': 0 } },
       });

@@ -1,10 +1,13 @@
 // ==========================================
 // MODULE MIRUSHIN — SushiScan (lecture)
-// Réécriture du Worker Cloudflare mirushin-connector : tout s'exécute dans l'application.
+// Recherche, chapitres et liste des pages s'exécutent dans l'application.
+// Seules les images passent par le Worker mirushin-connector (route /img) : SushiScan
+// les refuse (403) sans son Referer, qu'un module ne peut pas définir.
 // ==========================================
 
 const BASE = "https://sushiscan.net";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const IMAGE_PROXY = "https://mirushin-connector.naelkinziger.workers.dev/img";
 const MAX_PAGES = 500; // Limite de MiruShin par chapitre.
 
 async function getHtml(url) {
@@ -24,6 +27,10 @@ function cleanText(raw) {
         })
         .replace(/\s+/g, " ")
         .trim();
+}
+
+function proxied(image, referer) {
+    return image ? `${IMAGE_PROXY}?url=${encodeURIComponent(image)}&ref=${encodeURIComponent(referer)}` : "";
 }
 
 // Ramène un lien à une adresse HTTPS de SushiScan, sinon renvoie "".
@@ -57,7 +64,7 @@ async function searchResults(keyword) {
         seen.add(href);
         results.push({
             title,
-            image: cleanText(item.post_image),
+            image: proxied(cleanText(item.post_image), BASE + "/"),
             href,
             // Seuls les mangas et artbooks japonais se lisent de droite à gauche.
             readingDirection: /manhwa|manhua|comic|bande/i.test(item.post_type || "") ? "ltr" : "rtl"
@@ -115,5 +122,5 @@ async function extractPages(href) {
     if (!source) throw new Error("Ce chapitre ne contient aucune image");
     const pages = [...new Set(source.images.map(u => String(u).trim().replace(/^http:/i, "https:")))];
     if (pages.length > MAX_PAGES) console.log(`Chapitre de ${pages.length} pages : seules les ${MAX_PAGES} premières sont affichables`);
-    return { pages: pages.slice(0, MAX_PAGES) };
+    return { pages: pages.slice(0, MAX_PAGES).map(url => proxied(url, href)) };
 }
