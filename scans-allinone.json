@@ -4,14 +4,15 @@
   "author": {
     "name": "eliaskinzigeri-blip"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "language": "French",
   "type": "manga/manhwa/manhua/comic",
   "classification": "teen",
   "readingDirection": "rtl",
   "baseUrl": "https://mirushin-connector.naelkinziger.workers.dev",
   "pageHosts": [
-    "mirushin-connector.naelkinziger.workers.dev"
+    "mirushin-connector.naelkinziger.workers.dev",
+    "anime-sama.tv"
   ],
   "scriptUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/scans-allinone.js",
   "asyncJS": true

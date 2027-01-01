@@ -5,8 +5,9 @@
 // Ajouter une source :
 //   1. écrire un objet { id, name, search, getChapters, getPages } (voir ci-dessous) ;
 //   2. l'ajouter au tableau PROVIDERS, par ordre de priorité ;
-//   3. ajouter le domaine de ses images à IMG_HOSTS dans mirushin-connector/worker.js
-//      (ou à la variable IMG_ALLOWED_HOSTS du Worker).
+//   3. pour ses images : soit l'accès direct marche, et on ajoute leur hôte à « pageHosts »
+//      dans scans-allinone.json ; soit elles exigent un Referer, et on utilise proxied()
+//      en ajoutant leur domaine à IMG_HOSTS dans mirushin-connector/worker.js.
 //
 // Interface d'un provider (ref = identifiant libre, propre à la source) :
 //   search(query)      -> [{ ref, title, altTitles?, image?, readingDirection? }]
@@ -118,83 +119,129 @@ const SushiScan = {
     }
 };
 
-// ---------------------------------------------------------------- Provider 2 : MangaDex
+// ---------------------------------------------------------------- Provider 2 : Anime-Sama
+// Ses images acceptent l'accès direct de MiruShin : pas de proxy, l'hôte est dans pageHosts.
 
-const MangaDex = {
-    id: "mangadex",
-    name: "MangaDex",
-    api: "https://api.mangadex.org",
+const AnimeSama = {
+    id: "animesama",
+    name: "Anime-Sama",
+    base: "https://anime-sama.tv",
 
-    text(path) {
-        return getText(this.api + path, { "User-Agent": "MiruShin-ScansAllInOne/1.0" });
+    get(path) {
+        return getText(this.base + path, { "User-Agent": BROWSER_UA, "Referer": this.base + "/" });
     },
 
-    // MiruShin coupe les recherches à 96 Ko : on lit les fiches une à une pour garder les complètes.
-    parseMangas(text) {
-        try {
-            return JSON.parse(text).data || [];
-        } catch (e) {
-            return text.split(/,?(?=\{"id":"[0-9a-f-]{36}","type":"manga","attributes")/).slice(1).flatMap(part => {
-                try { return [JSON.parse(part)]; } catch (e) { return []; }
-            });
-        }
+    // Sections de scans VF d'une œuvre : [{ name, path, main }]. « main » = l'œuvre
+    // elle-même (Scans, couleur, noir et blanc) ; le reste est un spin-off à part.
+    panels(html) {
+        const code = html.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+        return [...code.matchAll(/panneauScan\(\s*"([^"]*)"\s*,\s*"([^"]*\/vf)\/?"\s*\)/gi)]
+            .map(([, name, path]) => ({ name: cleanText(name), path, main: /^scans?\b/i.test(name.trim()) }));
     },
 
     async search(query) {
-        const mangas = this.parseMangas(await this.text(`/manga?title=${encodeURIComponent(query)}&limit=10`
-            + "&availableTranslatedLanguage[]=fr&hasAvailableChapters=true&includes[]=cover_art"
-            + "&contentRating[]=safe&contentRating[]=suggestive&order[relevance]=desc"));
-        return mangas.map(manga => {
-            const a = manga.attributes;
-            const main = Object.values(a.title || {})[0] || "";
-            const alts = (a.altTitles || []).flatMap(t => Object.entries(t));
-            const french = alts.find(([lang]) => lang === "fr")?.[1];
-            const english = alts.find(([lang]) => lang === "en")?.[1];
-            const cover = (manga.relationships || []).find(r => r.type === "cover_art")?.attributes?.fileName;
-            return {
-                ref: manga.id,
-                title: french || a.title?.en || english || main,
-                // Une édition colorisée porte souvent le titre de l'œuvre d'origine : ne pas la confondre.
-                altTitles: /colou?red/i.test(main) ? [] : [main, ...alts.map(([, t]) => t)],
-                image: cover ? proxied(`https://uploads.mangadex.org/covers/${manga.id}/${cover}.512.jpg`) : "",
-                readingDirection: a.originalLanguage === "ja" ? "rtl" : "ltr"
-            };
-        });
+        const html = await getText(this.base + "/template-php/defaut/fetch.php", {
+            "User-Agent": BROWSER_UA,
+            "Referer": this.base + "/",
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+        }, "POST", "query=" + encodeURIComponent(query));
+        const works = html.split(/<a\b/i).slice(1).map(card => ({
+            ref: card.match(/href="[^"]*\/catalogue\/([^"\/?]+)\/?"/i)?.[1],
+            title: cleanText(card.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i)?.[1].replace(/<\/?mark>/gi, "")),
+            altTitles: cleanText(card.match(/class="asn-search-result-subtitle">([\s\S]*?)<\/p>/i)?.[1]).split(/,\s*/),
+            image: cleanText(card.match(/<img\b[^>]*\bsrc="([^"]+)"/i)?.[1]),
+            scans: /class="asn-search-meta">[^<]*\bScans\b/i.test(card)
+        })).filter(work => work.ref && work.title && work.scans);
+
+        // Les spin-offs et le format (manhwa…) ne sont que sur la fiche : on ouvre celles des
+        // trois premiers résultats.
+        const spinoffs = await Promise.all(works.slice(0, 3).map(async work => {
+            try {
+                const sheet = await this.get(`/catalogue/${work.ref}/`);
+                if (/<dt>Format<\/dt>\s*<dd>\s*(?:manhwa|manhua|webtoon|comic)/i.test(sheet)) work.readingDirection = "ltr";
+                return this.panels(sheet).filter(p => !p.main).map(p => ({
+                    ref: `${work.ref}/${p.path}`,
+                    title: fold(p.name).startsWith(fold(work.title)) ? p.name : `${work.title} ${p.name}`,
+                    image: work.image,
+                    readingDirection: work.readingDirection
+                }));
+            } catch (e) {
+                return [];
+            }
+        }));
+        return [...works, ...spinoffs.flat()];
     },
 
     async getDetails(ref) {
-        const d = JSON.parse(await this.text("/manga/" + ref)).data.attributes.description || {};
-        return cleanText(d.fr || d.en);
+        const html = await this.get(`/catalogue/${ref.split("/")[0]}/`);
+        return cleanText(html.match(/<meta name="description" content="([^"]*)"/i)?.[1]);
+    },
+
+    counts(work) {
+        return this.get("/s2/scans/get_nb_chap_et_img.php?oeuvre=" + encodeURIComponent(work)).then(JSON.parse);
+    },
+
+    // Le site nomme ses chapitres par position. Chaque page peut décaler la numérotation
+    // (« creerListe(1, 1045);newSP("One Shot");finirListe(1046); ») : on rejoue ces appels.
+    labels(html, total) {
+        const list = [];
+        let extras = 0, custom = false;
+        for (const script of html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []) {
+            const code = script.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+            for (const [, name, raw] of code.matchAll(/\b(resetListe|creerListe|newSPF?|finirListe)\(([^)]*)\)/g)) {
+                const args = raw.split(",").map(x => x.trim().replace(/^["']|["']$/g, ""));
+                custom = true;
+                if (name === "resetListe") list.length = 0;
+                else if (name === "newSP") { list.push("Chapitre " + args[0]); extras++; }
+                else if (name === "newSPF") { list.push(raw.trim().replace(/^["']|["']$/g, "")); extras++; }
+                else {
+                    const last = name === "finirListe" ? total - extras : Math.min(Number(args[1]), total);
+                    for (let n = Number(args[0]); n <= last; n++) list.push("Chapitre " + n);
+                }
+            }
+        }
+        if (!custom) for (let n = 1; n <= total; n++) list.push("Chapitre " + n);
+        return list;
+    },
+
+    async panelChapters(path) {
+        const html = await this.get(`/catalogue/${path}/`);
+        const raw = html.match(/id="titreOeuvre"[^>]*>([^<]*)</i)?.[1];
+        if (!raw) return [];
+        // Les espaces en trop font partie du nom de dossier : on ne décode que les entités.
+        const work = raw.replace(/&[#\w]+;/g, cleanText);
+        const counts = await this.counts(work);
+        const total = Object.keys(counts).reduce((max, n) => Math.max(max, parseInt(n, 10) || 0), 0);
+        return this.labels(html, total).slice(0, total).flatMap((label, i) => {
+            if (!counts[i + 1]) return []; // Dossier absent : pas encore en ligne.
+            const number = label.match(/^Chapitre\s+(\d+(?:[.,]\d+)?)$/i)?.[1];
+            return [{ ref: `${work}/${i + 1}`, title: number ? label : label.replace(/^Chapitre\s+/i, ""), number }];
+        });
     },
 
     async getChapters(ref) {
-        const page = async offset => JSON.parse(await this.text(`/manga/${ref}/feed?limit=500&offset=${offset}`
-            + "&translatedLanguage[]=fr&order[chapter]=asc&order[readableAt]=desc"
-            + "&contentRating[]=safe&contentRating[]=suggestive"));
-        const first = await page(0);
-        const offsets = [];
-        for (let o = 500; o < Math.min(first.total, MAX_CHAPTERS); o += 500) offsets.push(o);
-        const rest = await Promise.all(offsets.map(page));
-        return [first, ...rest].flatMap(p => p.data)
-            // Les chapitres « externes » (MangaPlus…) n'ont aucune image à lire ici.
-            .filter(c => !c.attributes.externalUrl && !c.attributes.isUnavailable && c.attributes.pages > 0)
-            .map(c => {
-                const { chapter, title } = c.attributes;
-                const label = chapter ? "Chapitre " + chapter : "One-shot";
-                return { ref: c.id, title: title ? `${label} — ${cleanText(title)}` : label, number: chapter };
-            });
+        const [slug, ...panel] = ref.split("/");
+        if (panel.length) return this.panelChapters(ref);
+        const main = this.panels(await this.get(`/catalogue/${slug}/`)).filter(p => p.main);
+        // La version couleur ne sert qu'à compléter la version noir et blanc, plus à jour.
+        main.sort((a, b) => /couleur/i.test(a.name) - /couleur/i.test(b.name));
+        const lists = await Promise.all(main.map(p => this.panelChapters(`${slug}/${p.path}`)));
+        return lists.flat();
     },
 
     async getPages(ref) {
-        const server = JSON.parse(await this.text(`/at-home/server/${ref}?forcePort443=true`));
-        return server.chapter.data.map(file => proxied(`${server.baseUrl}/data/${server.chapter.hash}/${file}`));
+        const at = ref.lastIndexOf("/");
+        const work = ref.slice(0, at), folder = ref.slice(at + 1);
+        const total = (await this.counts(work))[folder] || 0;
+        return Array.from({ length: total }, (_, i) => `${this.base}/s2/scans/${encodeURIComponent(work)}/${folder}/${i + 1}.jpg`);
     }
 };
 
 // ---------------------------------------------------------------- Liste des sources
 // À numéro de chapitre égal, la première source de la liste l'emporte.
 
-const PROVIDERS = [SushiScan, MangaDex];
+const PROVIDERS = [SushiScan, AnimeSama];
 
 // ---------------------------------------------------------------- Cœur (indépendant des sources)
 
