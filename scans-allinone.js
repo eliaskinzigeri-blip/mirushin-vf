@@ -20,14 +20,59 @@ const IMAGE_PROXY = "https://mirushin-connector.naelkinziger.workers.dev/img";
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SOURCE_TIMEOUT = 3500;  // Recherche et chapitres : maximum par source.
 const PAGES_TIMEOUT = 12000;  // Lecture : une seule source possible, on lui laisse le temps.
+const CACHE_TIME = 10 * 60 * 1000;
 const MAX_PAGES = 500;        // Limites de MiruShin.
 const MAX_CHAPTERS = 5000;
 
 // ---------------------------------------------------------------- Outils
 
+// ---- Délais. MiruShin attend la fin des minuteries et requêtes laissées en route avant de
+// rendre la main : une seule minuterie courte sert donc à tous les délais.
+const deadlines = new Set();
+let lastTick = 0;
+
+function tick() {
+    lastTick = Date.now();
+    for (const d of [...deadlines]) if (lastTick >= d.at) { deadlines.delete(d); d.expire(); }
+    if (deadlines.size) setTimeout(tick, 150);
+}
+
+// Résultat de la tâche, ou valeur de repli en cas d'erreur ou de délai dépassé. Ne lève jamais d'erreur.
+function withTimeout(task, ms, fallback, onError) {
+    return new Promise(resolve => {
+        let done = false;
+        const finish = (value, error) => {
+            if (done) return;
+            done = true;
+            deadlines.delete(d);
+            if (error && onError) onError(error);
+            resolve(value);
+        };
+        const d = { at: Date.now() + ms, expire: () => finish(fallback, new Error("délai dépassé")) };
+        // Une minuterie interrompue par MiruShin entre deux appels est relancée ici.
+        const idle = !deadlines.size || Date.now() - lastTick > 1000;
+        deadlines.add(d);
+        if (idle) { lastTick = Date.now(); setTimeout(tick, 150); }
+        Promise.resolve().then(task).then(value => finish(value), error => finish(fallback, error));
+    });
+}
+
+// ---- Mémoire courte : évite de recharger la même page entre la recherche, la liste et la lecture.
+const cache = new Map();
+
+async function cached(key, load) {
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < CACHE_TIME) return hit.value;
+    const value = await load();
+    if (cache.size >= 40) cache.delete(cache.keys().next().value);
+    cache.set(key, { value, at: Date.now() });
+    return value;
+}
+
+// Réponse obligatoirement réussie. MiruShin signale une panne réseau par le statut 0, sans erreur.
 async function getText(url, headers, method = "GET", body = null) {
     const response = await fetchv2(url, headers, method, body);
-    if (response.status && response.status !== 200) throw new Error("HTTP " + response.status);
+    if (response.status !== undefined && response.status !== 200) throw new Error("HTTP " + response.status);
     return await response.text();
 }
 
@@ -53,7 +98,7 @@ function cleanText(raw) {
 
 // Garde les lettres de tous les alphabets : sinon « NARUTO サスケ烈伝 » deviendrait « naruto ».
 function fold(text) {
-    return String(text || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    return String(text || "").replace(/×/g, "x").replace(/œ/gi, "oe").replace(/æ/gi, "ae").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
 // ---------------------------------------------------------------- Provider 1 : SushiScan
@@ -64,7 +109,7 @@ const SushiScan = {
     base: "https://sushiscan.net",
 
     html(url) {
-        return getText(url, { "User-Agent": BROWSER_UA, "Referer": this.base + "/" });
+        return cached(url, () => getText(url, { "User-Agent": BROWSER_UA, "Referer": this.base + "/" }));
     },
 
     // Ramène un lien à une adresse HTTPS du site, sinon renvoie "".
@@ -128,7 +173,7 @@ const AnimeSama = {
     base: "https://anime-sama.tv",
 
     get(path) {
-        return getText(this.base + path, { "User-Agent": BROWSER_UA, "Referer": this.base + "/" });
+        return cached(this.base + path, () => getText(this.base + path, { "User-Agent": BROWSER_UA, "Referer": this.base + "/" }));
     },
 
     // Sections de scans VF d'une œuvre : [{ name, path, main }]. « main » = l'œuvre
@@ -255,24 +300,13 @@ function decodeHref(href) {
     }));
 }
 
-function withTimeout(task, ms) {
-    let timer;
-    return Promise.race([
-        task(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("délai dépassé")), ms); })
-    ]).finally(() => { if (typeof clearTimeout === "function") clearTimeout(timer); });
-}
-
 // Lance toutes les sources en même temps. Une source en panne est ignorée, sauf si toutes le sont.
 async function askAll(providers, action) {
     const errors = [];
     const answers = await Promise.all(providers.map(async provider => {
-        try {
-            return { provider, items: await withTimeout(async () => action(provider), SOURCE_TIMEOUT) };
-        } catch (error) {
-            errors.push(`${provider.name} : ${error.message || error}`);
-            return { provider, items: [] };
-        }
+        const items = await withTimeout(() => action(provider), SOURCE_TIMEOUT, [],
+            error => errors.push(`${provider.name} : ${error.message || error}`));
+        return { provider, items };
     }));
     if (errors.length) console.log(errors.join(" ; "));
     if (providers.length && errors.length === providers.length) throw new Error(errors.join(" ; "));
@@ -287,11 +321,26 @@ function findSame(items, wanted) {
     return items.find(item => wanted.has(mainName(item))) || items.find(item => allNames(item).some(n => wanted.has(n)));
 }
 
+// Recherche dans une source ; sans résultat, retente sans accents ni ponctuation, puis sans sous-titre.
+async function searchIn(provider, query) {
+    const main = fold(query.split(/:\s+|\s+[-–—~]/)[0]);
+    let items = await provider.search(query);
+    for (const retry of new Set([fold(query), main])) {
+        if (!items.length && retry.length > 2 && retry !== query.toLowerCase()) {
+            // Une recherche élargie ramène du bruit : tous les mots doivent figurer dans un des noms.
+            const words = retry.split(" ");
+            items = (await provider.search(retry)).filter(item =>
+                allNames(item).some(name => words.every(word => name.split(" ").includes(word))));
+        }
+    }
+    return items;
+}
+
 async function searchResults(keyword) {
     const query = String(keyword || "").trim();
     if (!query) return [];
     const groups = [];
-    for (const { provider, items } of await askAll(PROVIDERS, p => p.search(query))) {
+    for (const { provider, items } of await askAll(PROVIDERS, p => searchIn(p, query))) {
         const left = items.filter(item => item.ref && cleanText(item.title));
         for (const group of groups) {
             const same = findSame(left, group.names);
@@ -299,6 +348,7 @@ async function searchResults(keyword) {
             left.splice(left.indexOf(same), 1);
             group.refs.push([provider.id, same.ref]);
             allNames(same).forEach(n => group.names.add(n));
+            if (!group.aliases.length) group.aliases = (same.altTitles || []).filter(t => /[a-z]{3}/i.test(t)).slice(0, 3);
             group.image = group.image || same.image;
         }
         for (const item of left) {
@@ -307,6 +357,7 @@ async function searchResults(keyword) {
                 image: item.image || "",
                 readingDirection: item.readingDirection || "rtl",
                 names: new Set(allNames(item)),
+                aliases: (item.altTitles || []).filter(t => /[a-z]{3}/i.test(t)).slice(0, 3),
                 refs: [[provider.id, item.ref]]
             });
         }
@@ -318,7 +369,7 @@ async function searchResults(keyword) {
         .map(g => ({
             title: g.title,
             image: g.image,
-            href: encodeHref([...g.refs, ["title", g.title]]),
+            href: encodeHref([...g.refs, ["title", g.title], ...(g.aliases.length ? [["aliases", g.aliases.join("\n")]] : [])]),
             readingDirection: g.readingDirection
         }));
 }
@@ -333,8 +384,14 @@ async function extractDetails(href) {
 async function extractChapters(href) {
     const refs = decodeHref(href);
     const answers = await askAll(PROVIDERS, async p => {
-        // Source absente de la recherche (en panne, ou autre titre) : on retente avec le titre affiché.
-        const ref = refs[p.id] || findSame(await p.search(refs.title), new Set([fold(refs.title)]))?.ref;
+        // Source absente de la recherche (en panne, ou autre titre) : on retente avec tous les noms connus.
+        let ref = refs[p.id];
+        if (!ref) {
+            const names = [refs.title, ...(refs.aliases || "").split("\n")].filter(Boolean);
+            const found = await Promise.all(names.map(name => p.search(name).catch(() => [])));
+            const wanted = new Set(names.map(fold).filter(Boolean));
+            ref = found.flat().find(item => wanted.has(mainName(item)))?.ref;
+        }
         return ref ? await p.getChapters(ref) : [];
     });
     const merged = new Map();
@@ -369,7 +426,9 @@ async function extractPages(href) {
     const refs = decodeHref(href);
     const provider = PROVIDERS.find(p => refs[p.id]);
     if (!provider) throw new Error("Source inconnue pour ce chapitre");
-    const pages = [...new Set(await withTimeout(() => provider.getPages(refs[provider.id]), PAGES_TIMEOUT))];
+    let failure = null;
+    const pages = [...new Set(await withTimeout(() => provider.getPages(refs[provider.id]), PAGES_TIMEOUT, [], e => { failure = e; }))];
+    if (failure) throw new Error(`${provider.name} : ${failure.message}`);
     if (!pages.length) throw new Error(`${provider.name} : aucune image pour ce chapitre`);
     if (pages.length > MAX_PAGES) console.log(`${pages.length} pages : seules les ${MAX_PAGES} premières sont affichables`);
     return { pages: pages.slice(0, MAX_PAGES) };
