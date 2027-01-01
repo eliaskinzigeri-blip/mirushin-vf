@@ -307,6 +307,21 @@ function numberedPanels(html, base) {
     });
 }
 
+// Ressemblance entre deux titres normalisés, de 0 à 1 (mots en commun ou fautes de frappe).
+function similarity(a, b) {
+    const wordsA = new Set(a.split(" ")), wordsB = new Set(b.split(" "));
+    const common = [...wordsA].filter(w => wordsB.has(w)).length;
+    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+        const next = [i];
+        for (let j = 1; j <= b.length; j++) {
+            next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        row = next;
+    }
+    return Math.max(common / new Set([...wordsA, ...wordsB]).size, 1 - row[b.length] / Math.max(a.length, b.length, 1));
+}
+
 const seriesHref = anime => `${anime.href}?series=1&title=${encodeURIComponent(anime.title)}`;
 
 async function searchResults(keyword) {
@@ -321,7 +336,10 @@ async function searchResults(keyword) {
         }
 
         // L'œuvre demandée d'abord : titre exact, puis autre nom exact, puis début de titre.
-        const rank = w => w.names[0] === wanted ? 0 : w.names.includes(wanted) ? 1 : w.names.some(n => n.startsWith(wanted) || (n.length > 3 && wanted.startsWith(n + " "))) ? 2 : 3;
+        const rank = w => w.names[0] === wanted ? 0 : w.names.includes(wanted) ? 1 : w.names.some(n => (wanted.length > 3 && n.startsWith(wanted)) || (n.length > 3 && wanted.startsWith(n + " "))) ? 2 : 3;
+        // Le site renvoie toujours quelque chose : « All'arrembaggio! » (One Piece en italien) donne
+        // « All Out ». Mieux vaut ne rien renvoyer : MiruShin essaie alors un autre titre.
+        works = works.filter(w => rank(w) < 3 || w.names.some(n => similarity(n, wanted) >= 0.55));
         works.sort((a, b) => rank(a) - rank(b));
 
         const expanded = (await Promise.all(works.slice(0, 3).map(async (anime) => {
@@ -332,12 +350,14 @@ async function searchResults(keyword) {
             const html = await withTimeout(() => cached(anime.href, () => getPage(anime.href)), SOURCE_TIMEOUT, "");
             if (!html) return fallback;
 
-            const seasons = seasonPanels(html, anime.href).map(({ name, url, num }) => ({
+            const seasons = numberedPanels(html, anime.href).map(({ name, url, num, season: position }) => ({
                 title: `${anime.title} — ${name}`,
                 image: anime.image,
                 href: url + query(num),
                 aliases: num > 0 && /^saison\s*\d+$/i.test(name.replace(/\s*\(.*$/, "").trim()) ? seasonAliases(anime, works, num) : [],
                 series,
+                season: position,
+                seasonName: name,
                 asked: season > 0 && num === season && rank(anime) < 3
             }));
             return seasons.length ? seasons : fallback;
@@ -345,7 +365,7 @@ async function searchResults(keyword) {
 
         // « Saison 2 » demandée : elle passe en tête.
         if (season) expanded.sort((a, b) => !!b.asked - !!a.asked);
-        return JSON.stringify(expanded.map(({ title, image, href, aliases = [], series }) => ({ title, image, href, aliases, series })));
+        return JSON.stringify(expanded.map(({ title, image, href, aliases = [], series, season: position, seasonName }) => ({ title, image, href, aliases, series, season: position, seasonName })));
     } catch (e) {
         return JSON.stringify([]);
     }
