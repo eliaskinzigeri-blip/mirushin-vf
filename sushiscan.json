@@ -1,0 +1,17 @@
+{
+  "sourceName": "SushiScan",
+  "iconUrl": "https://sushiscan.net/wp-content/uploads/cropped-IconSushiScan-192x192.png",
+  "author": {
+    "name": "eliaskinzigeri-blip"
+  },
+  "version": "1.0.0",
+  "language": "French",
+  "type": "manga/manhwa/manhua/comic",
+  "classification": "teen",
+  "readingDirection": "rtl",
+  "baseUrl": "https://sushiscan.net",
+  "searchBaseUrl": "https://sushiscan.net/?s=%s",
+  "pageHosts": ["c.sushiscan.net", "c1.sushiscan.net"],
+  "scriptUrl": "https://raw.githubusercontent.com/eliaskinzigeri-blip/mirushin-vf/main/sushiscan.js",
+  "asyncJS": true
+}
